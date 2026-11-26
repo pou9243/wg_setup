@@ -42,6 +42,8 @@ _DEFAULT_READONLY_PREFIXES: tuple[tuple[str, ...], ...] = (
     ("ip", "route", "get"),
     ("ip", "-4", "route", "show"),
     ("ip", "-6", "route", "show"),
+    ("ip", "-4", "-o", "addr", "show"),
+    ("ip", "-6", "-o", "addr", "show"),
     ("sysctl", "-n"),
     ("systemctl", "is-enabled"),
     ("systemctl", "is-active"),
