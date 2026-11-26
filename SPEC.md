@@ -4,23 +4,16 @@
 - **목표:** 리눅스 서버에 WireGuard VPN 서버를 쉽게 구축하고 피어(클라이언트)를 추가·삭제·QR 발급하는 재사용 CLI 도구.
 - **비목표 (당분간 구현 안 함):** 웹 UI 대시보드, Windows 서버 지원, 다중 VPN 허브-스포크 클러스터링.
 
-## 2. 현재 마일스톤 (M6: `wg0.conf` SSOT 파서 · 렌더러 · 클라이언트 설정/스트립 생성) [확정 후 구현 중 수정 금지]
+## 2. 현재 마일스톤 (M7: 네트워크 감지 · IP 할당 · 다중 SSH 포트 탐색) [확정 후 구현 중 수정 금지]
 
-### M6: `wg0.conf` SSOT 파서 · 렌더러 · 클라이언트 설정/스트립 생성 *(진행 예정)*
-- **목표:** 주석·메타데이터·`unmanaged` 피어를 손실 없이 보존하는 `<iface>.conf` 라인 기반 파서/렌더러, 클라이언트 `.conf` 렌더러, `wg syncconf` 직접 스트립 변환기를 구현한다.
-- **대상 파일:** `src/wg_setup/config.py`, `tests/unit/test_config.py`
-- **선행 의존성:** M3, M5
-- **핵심 구현 범위:** `# WG_SETUP_*` 10개 헤더 및 `# BEGIN_PEER`/`# END_PEER` 파싱/렌더링(`unmanaged` 및 `[Interface]` 커스텀 지시어 보존, 손상 마커 오류, 오류 메시지 내 `PrivateKey` 원문 비노출), 클라이언트 `.conf` 렌더링(`DNS=none` 라인 생략, IPv6 `[...]:port`), `strip_wg_quick_directives`(주석·빈 줄 및 대소문자 무관 `wg-quick` 9개 키 제거)
-- **완료 기준 (`pytest`):** `pytest tests/unit/test_config.py` 통과 (라운드트립 보존, 깨진 마커 탐지, `DNS=none` 생략, IPv6 Endpoint 포매팅, 대소문자 혼합 `Address`/`PostUp` 등 9개 키 스트립 검증)
-
-### 예정 구현 마일스톤 로드맵 (M7 ~ M11)
-
-#### M7: 네트워크 감지 · IP 할당 · 다중 SSH 포트 탐색
+### M7: 네트워크 감지 · IP 할당 · 다중 SSH 포트 탐색 *(진행 예정)*
 - **목표:** 서브넷 라우트 충돌 검사, IPv4/IPv6 가용 주소 할당, 외부 NIC/공인 IP 감지, 4대 소스 기반 다중 SSH 포트 탐색을 구현한다.
 - **대상 파일:** `src/wg_setup/network.py`, `tests/unit/test_network.py`
 - **선행 의존성:** M3, M4, M6
 - **핵심 구현 범위:** `ip route` 중복/충돌 검사(Exit `4`), 서버 `.1`/`::1` 및 관리+비관리 피어 사용 IP 회피 최소 미사용 IP 할당(고갈 시 Exit `4`), `ip route show default` 외부 NIC 정규식 검증 및 `output_only`/`dry_run` `eth0` 폴백, 4대 소스 SSH 포트 탐지(`sshd_config` + 상대 `Include` + 파일 단위 `Match` + 인라인 주석, `systemctl show ssh.socket` + 우선순위 첫 유닛 1개 + `ssh.socket.d/*.conf` `ListenStream=` 리셋, `LC_ALL=C ss -tlnp` `sshd`/`sshd-session`/IPv6 스코프, `SSH_CONNECTION`) 및 기본 `22`/감지 실패 판정
 - **완료 기준 (`pytest`):** `pytest tests/unit/test_network.py` 통과 (`/30` 고갈, `unmanaged` IP 회피, 삭제 IP 재사용, 비정상 NIC 거부 Exit `2`, Ubuntu 24.04 `ssh.socket` 오버라이드·비활성 판정·`ListenStream=` 리셋·파일 단위 `Match`·`Listen=` `(Stream)` 접미어 파싱 검증)
+
+### 예정 구현 마일스톤 로드맵 (M8 ~ M11)
 
 #### M8: 방화벽 백엔드 & SSH 최우선 안전장치 + NAT
 - **목표:** `ufw`/`nftables`/`iptables`(+`ip6tables`) 백엔드 탐지, 다중 SSH IPv4/IPv6 최우선 등록, 목표 방화벽 기준 NAT 템플릿, 스냅샷 기반 원자적 롤백을 구현한다.
@@ -51,6 +44,10 @@
 - **완료 기준 (`pytest`):** 전체 `pytest` 스위트(`tests/unit` + `tests/integration`) 100% 통과, `python3 -m wg_setup` 실행 검증, 생성 파일 `0700`/`0600` 권한 및 `stdout`/`stderr`/예외 메시지 내 평문 개인키 미유출, 호스트 미변경 검증 완료
 
 ## 3. 완료된 마일스톤
+
+### M6: `wg0.conf` SSOT 파서 · 렌더러 · 클라이언트 설정/스트립 생성 *(완료)*
+- [x] 라인 기반 `wg0.conf` SSOT 파서/렌더러(`# WG_SETUP_*` 10개 헤더, 마커 검증, `unmanaged` 무손실 보존), 클라이언트 `.conf` 렌더러(`DNS=none` 생략, IPv6 `[...]:port`), `resolve_peer_allowed_ips`, `wg syncconf` 대소문자 무관 9키 직접 스트립 (`src/wg_setup/config.py`) 구현 및 `reviewer` 최종 승인
+- [x] `tests/unit/test_config.py` 14건 단위 테스트 작성 및 통과 (`TemporaryDirectory` 격리, 호스트 미변경)
 
 ### M5: 암호화 키 생성 · 원자적 `0700`/`0600` 파일 I/O · 마스킹 *(완료)*
 - [x] 키 생성/검증(`is_valid_wg_key`, `generate_private_key`, `derive_public_key`, `generate_preshared_key`), `0700`/`0600` 원자적 I/O(`O_NOFOLLOW | O_NONBLOCK`, `fchmod`, 임시파일/스냅샷/아카이브, `redact_config_text`) (`src/wg_setup/crypto.py`) 구현 및 `reviewer` 최종 승인
