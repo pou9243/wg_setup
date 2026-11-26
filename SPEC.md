@@ -4,23 +4,16 @@
 - **목표:** 리눅스 서버에 WireGuard VPN 서버를 쉽게 구축하고 피어(클라이언트)를 추가·삭제·QR 발급하는 재사용 CLI 도구.
 - **비목표 (당분간 구현 안 함):** 웹 UI 대시보드, Windows 서버 지원, 다중 VPN 허브-스포크 클러스터링.
 
-## 2. 현재 마일스톤 (M8: 방화벽 백엔드 & SSH 최우선 안전장치 + NAT) [확정 후 구현 중 수정 금지]
+## 2. 현재 마일스톤 (M9: 6단계 실행 파이프라인 & Undo Stack 롤백 엔진) [확정 후 구현 중 수정 금지]
 
-### M8: 방화벽 백엔드 & SSH 최우선 안전장치 + NAT *(진행 예정)*
-- **목표:** `ufw`/`nftables`/`iptables`(+`ip6tables`) 백엔드 탐지, 다중 SSH IPv4/IPv6 최우선 등록, 목표 방화벽 기준 NAT 템플릿, 스냅샷 기반 원자적 롤백을 구현한다.
-- **대상 파일:** `src/wg_setup/firewall.py`, `tests/unit/test_firewall.py`
-- **선행 의존성:** M3, M4, M7
-- **핵심 구현 범위:** `detect_firewall_state`, `build_nat_rules`(목표 방화벽 기준 `nft` 전용 테이블 `inet wg_setup_<iface>` vs `iptables`/`ip6tables`, 모든 `PostDown` `2>/dev/null || true`), `UFW`(`LC_ALL=C`, 커널 IPv6 확인 후 `/etc/default/ufw`, `ufw prepend` 내림차순, 스냅샷 복원 + `ufw reload`/`disable`), `NFTABLES`(`NONE -> NFTABLES` `/etc/nftables.conf` + `policy drop` + `nft -c -f` + `systemctl enable --now nftables`, 활성 시 다중 테이블 모든 `hook input`/`hook forward` 역순 `insert rule` + 영속성, 롤백 시 `systemctl disable --now nftables` 선행 후 `/etc/nftables.conf` 복원/`unlink` 및 `nft -f` 복구), `IPTABLES`(`NONE -> IPTABLES` 기본 정책, 활성 시 `-I INPUT 1` 역순 삽입, `iptables-restore`/`ip6tables-restore`)
-- **완료 기준 (`pytest`):** `pytest tests/unit/test_firewall.py` 통과 (SSH IPv4/IPv6 최우선 선행 순서 단언, SSH 미감지 시 Exit `4`, 비대칭 UFW/다중 테이블 nftables/인덱스 안전 iptables, 롤백 시 `NONE -> NFTABLES` 순서 및 미존재 `/etc/nftables.conf` `unlink` 검증)
-
-### 예정 구현 마일스톤 로드맵 (M9 ~ M11)
-
-#### M9: 6단계 실행 파이프라인 & Undo Stack 롤백 엔진
+### M9: 6단계 실행 파이프라인 & Undo Stack 롤백 엔진 *(진행 예정)*
 - **목표:** `init`·`peer add/remove/list/show/qr` 유스케이스 오케스트레이션, LIFO Undo Stack, `SIGINT` 지연/복구, `init --force` 재초기화, `qrencode` 파이프 출력을 구현한다.
 - **대상 파일:** `src/wg_setup/service.py`, `tests/unit/test_service.py`
 - **선행 의존성:** M3 ~ M8
 - **핵심 구현 범위:** `ExecutionContext`(비시스템 `--config-dir` 암묵적 `--output-only` 판정 및 `--dry-run` 최우선 적용), `UndoStack` LIFO 역순 복구 및 `SIGINT` 지연/핸들러 복원(체크포인트 리포트, `Exit 5`/`6`/`130`), `init --force` Step 0~6 (`Undo_RestoreServiceState` 후 `Undo_RestoreFiles` 적재, 아카이브 `backups/<iface>-<ts>/` 항상 보존), `--auto-install-deps`(`Confirm` 후 `Execute` 초입, `stdin=DEVNULL`, `stderr` 리다이렉트, 비롤백), `init -> first peer` 독립 트랜잭션, `peer add` SSOT 승계/오버라이드/`<DRY_RUN_SERVER_PUBLIC_KEY>`, `qrencode` `stdin` 파이프 & `-t ansiutf8`/`-t ASCII` 선택
 - **완료 기준 (`pytest`):** `pytest tests/unit/test_service.py` 통과 (각 단계 실패 시 LIFO 롤백 Exit `5`/훅 실패 Exit `6`/SIGINT Exit `130`, `init --force` `was_up=False & was_systemd_enabled=True` 복원, 첫 피어 실패 시 `init` 보존, `qrencode` argv 키 미전달, `--dry-run` `wg` 미설치 Exit `0` 검증)
+
+### 예정 구현 마일스톤 로드맵 (M10 ~ M11)
 
 #### M10: 대화형 프롬프트 · 단독 메뉴 UX
 - **목표:** 순수 7-bit ASCII 영어 대화형 UI, `stdout`/`stderr` 엄격 분리, 단독 메뉴, `[y/d/N]` 확인 루프, `stdout` 비-TTY QR 재확인을 구현한다.
@@ -37,6 +30,10 @@
 - **완료 기준 (`pytest`):** 전체 `pytest` 스위트(`tests/unit` + `tests/integration`) 100% 통과, `python3 -m wg_setup` 실행 검증, 생성 파일 `0700`/`0600` 권한 및 `stdout`/`stderr`/예외 메시지 내 평문 개인키 미유출, 호스트 미변경 검증 완료
 
 ## 3. 완료된 마일스톤
+
+### M8: 방화벽 백엔드 & SSH 최우선 안전장치 + NAT *(완료)*
+- [x] `ufw`/`nftables`/`iptables`(+`ip6tables`) 백엔드 탐지, 목표 방화벽 기준 NAT(`PostDown` `2>/dev/null || true`), 다중 SSH IPv4/IPv6 최우선 삽입(`ufw prepend`, `nft insert rule`, `iptables -I INPUT 1`), 스냅샷 기반 원자적 롤백(`NONE -> NFTABLES` 선행 `disable --now` 순서 포함) (`src/wg_setup/firewall.py`, `src/wg_setup/system.py` readonly 가드 보강) 구현 및 `reviewer` 최종 승인
+- [x] `tests/unit/test_firewall.py` 20건 단위 테스트 작성 및 통과 (`MockRunner` + `TemporaryDirectory` 격리, 호스트 미변경)
 
 ### M7: 네트워크 감지 · IP 할당 · 다중 SSH 포트 탐색 *(완료)*
 - [x] 서버/피어 IP 할당(지연 이터레이터, `unmanaged` 회피, `/30`·`/126` 고갈), 호스트 라우트 충돌 검사, 외부 NIC 정규식 검증·공인 IP 탐지, 4대 소스 다중 SSH 포트 탐지(Ubuntu 24.04 `ssh.socket` 포함) (`src/wg_setup/network.py`, `src/wg_setup/system.py` readonly prefix 보강) 구현 및 `reviewer` 최종 승인

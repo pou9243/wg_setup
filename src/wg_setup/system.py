@@ -54,6 +54,33 @@ _DEFAULT_READONLY_PREFIXES: tuple[tuple[str, ...], ...] = (
     ("nft", "-j", "list"),
     ("iptables-save",),
     ("ip6tables-save",),
+    ("iptables", "-S"),
+    ("ip6tables", "-S"),
+)
+
+_IPTABLES_MUTATION_FLAGS: frozenset[str] = frozenset(
+    {
+        "-A",
+        "-I",
+        "-D",
+        "-F",
+        "-P",
+        "-X",
+        "-Z",
+        "-R",
+        "-N",
+        "-E",
+        "--append",
+        "--insert",
+        "--delete",
+        "--flush",
+        "--policy",
+        "--delete-chain",
+        "--zero",
+        "--replace",
+        "--new-chain",
+        "--rename-chain",
+    }
 )
 
 _FORBIDDEN_READONLY_FLAGS: dict[str, frozenset[str]] = {
@@ -61,6 +88,8 @@ _FORBIDDEN_READONLY_FLAGS: dict[str, frozenset[str]] = {
     "ss": frozenset({"-K", "--kill"}),
     "iptables-save": frozenset({"-f", "--file"}),
     "ip6tables-save": frozenset({"-f", "--file"}),
+    "iptables": _IPTABLES_MUTATION_FLAGS,
+    "ip6tables": _IPTABLES_MUTATION_FLAGS,
 }
 
 __all__ = [
