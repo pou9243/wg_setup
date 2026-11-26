@@ -4,23 +4,16 @@
 - **목표:** 리눅스 서버에 WireGuard VPN 서버를 쉽게 구축하고 피어(클라이언트)를 추가·삭제·QR 발급하는 재사용 CLI 도구.
 - **비목표 (당분간 구현 안 함):** 웹 UI 대시보드, Windows 서버 지원, 다중 VPN 허브-스포크 클러스터링.
 
-## 2. 현재 마일스톤 (M5: 암호화 키 생성 · 원자적 `0700`/`0600` 파일 I/O · 마스킹) [확정 후 구현 중 수정 금지]
+## 2. 현재 마일스톤 (M6: `wg0.conf` SSOT 파서 · 렌더러 · 클라이언트 설정/스트립 생성) [확정 후 구현 중 수정 금지]
 
-### M5: 암호화 키 생성 · 원자적 `0700`/`0600` 파일 I/O · 마스킹 *(진행 예정)*
-- **목표:** 키 생성 추상화, `0700`/`0600` 원자적 생성(`O_NOFOLLOW`, `O_NONBLOCK`, `fchmod`), `--output` 안전 쓰기, 임시파일/스냅샷 및 비밀키 마스킹을 구현한다.
-- **대상 파일:** `src/wg_setup/crypto.py`, `tests/unit/test_crypto.py`
-- **선행 의존성:** M3, M4
-- **핵심 구현 범위:** `generate_private_key`/`derive_public_key`/`generate_preshared_key`(`redact_input=True`), `ensure_secure_dir`(`0700`), `atomic_write_secure_file`(끝 `/` 거부, `lstat` `S_ISREG`, `O_NONBLOCK|O_NOFOLLOW`, `fstat` 검증, 쓰기 전 `fchmod(0o600)` + `ftruncate(0)`), 비-`.conf` 난수 임시파일(`finally unlink`), `O_NOFOLLOW`/`0600` 스냅샷·아카이브 복사(`shutil.copy` 금지), `redact_config_text`
-- **완료 기준 (`pytest`):** `pytest tests/unit/test_crypto.py` 통과 (`0700`/`0600` 모드 검증, 심볼릭 링크/FIFO/디렉토리/끝 `/` 차단 Exit `2`, 기존 파일 `--force` 미지정 Exit `4`, `0644` 덮어쓰기 시 `0600` 강제 전환)
-
-### 예정 구현 마일스톤 로드맵 (M6 ~ M11)
-
-#### M6: `wg0.conf` SSOT 파서 · 렌더러 · 클라이언트 설정/스트립 생성
+### M6: `wg0.conf` SSOT 파서 · 렌더러 · 클라이언트 설정/스트립 생성 *(진행 예정)*
 - **목표:** 주석·메타데이터·`unmanaged` 피어를 손실 없이 보존하는 `<iface>.conf` 라인 기반 파서/렌더러, 클라이언트 `.conf` 렌더러, `wg syncconf` 직접 스트립 변환기를 구현한다.
 - **대상 파일:** `src/wg_setup/config.py`, `tests/unit/test_config.py`
 - **선행 의존성:** M3, M5
 - **핵심 구현 범위:** `# WG_SETUP_*` 10개 헤더 및 `# BEGIN_PEER`/`# END_PEER` 파싱/렌더링(`unmanaged` 및 `[Interface]` 커스텀 지시어 보존, 손상 마커 오류, 오류 메시지 내 `PrivateKey` 원문 비노출), 클라이언트 `.conf` 렌더링(`DNS=none` 라인 생략, IPv6 `[...]:port`), `strip_wg_quick_directives`(주석·빈 줄 및 대소문자 무관 `wg-quick` 9개 키 제거)
 - **완료 기준 (`pytest`):** `pytest tests/unit/test_config.py` 통과 (라운드트립 보존, 깨진 마커 탐지, `DNS=none` 생략, IPv6 Endpoint 포매팅, 대소문자 혼합 `Address`/`PostUp` 등 9개 키 스트립 검증)
+
+### 예정 구현 마일스톤 로드맵 (M7 ~ M11)
 
 #### M7: 네트워크 감지 · IP 할당 · 다중 SSH 포트 탐색
 - **목표:** 서브넷 라우트 충돌 검사, IPv4/IPv6 가용 주소 할당, 외부 NIC/공인 IP 감지, 4대 소스 기반 다중 SSH 포트 탐색을 구현한다.
@@ -58,6 +51,10 @@
 - **완료 기준 (`pytest`):** 전체 `pytest` 스위트(`tests/unit` + `tests/integration`) 100% 통과, `python3 -m wg_setup` 실행 검증, 생성 파일 `0700`/`0600` 권한 및 `stdout`/`stderr`/예외 메시지 내 평문 개인키 미유출, 호스트 미변경 검증 완료
 
 ## 3. 완료된 마일스톤
+
+### M5: 암호화 키 생성 · 원자적 `0700`/`0600` 파일 I/O · 마스킹 *(완료)*
+- [x] 키 생성/검증(`is_valid_wg_key`, `generate_private_key`, `derive_public_key`, `generate_preshared_key`), `0700`/`0600` 원자적 I/O(`O_NOFOLLOW | O_NONBLOCK`, `fchmod`, 임시파일/스냅샷/아카이브, `redact_config_text`) (`src/wg_setup/crypto.py`) 구현 및 `reviewer` 최종 승인
+- [x] `tests/unit/test_crypto.py` 22건 단위 테스트 작성 및 통과 (`TemporaryDirectory` + `MockRunner` 격리, 호스트 미변경)
 
 ### M4: 시스템 명령 추상화 & OS/런타임 어댑터 계층 *(완료)*
 - [x] `SystemPaths`, `CommandRunner` Protocol / `SubprocessCommandRunner` / `DryRunCommandRunner`, `SystemAdapter` (`src/wg_setup/system.py`) 구현 및 `reviewer` 최종 승인
