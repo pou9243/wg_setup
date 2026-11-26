@@ -4,33 +4,16 @@
 - **목표:** 리눅스 서버에 WireGuard VPN 서버를 쉽게 구축하고 피어(클라이언트)를 추가·삭제·QR 발급하는 재사용 CLI 도구.
 - **비목표 (당분간 구현 안 함):** 웹 UI 대시보드, Windows 서버 지원, 다중 VPN 허브-스포크 클러스터링.
 
-## 2. 현재 마일스톤 (M3: 도메인 모델 · 보안 입력 검증) [확정 후 구현 중 수정 금지]
+## 2. 현재 마일스톤 (M5: 암호화 키 생성 · 원자적 `0700`/`0600` 파일 I/O · 마스킹) [확정 후 구현 중 수정 금지]
 
-### M3: 도메인 모델 · 보안 입력 검증 *(진행 예정)*
-- **목표:** 전 모듈이 공유할 핵심 데이터 구조, 종료 코드, 도메인 예외 및 입력/식별자 보안 검증기를 구축한다.
-- **대상 파일:** `src/wg_setup/__init__.py`, `src/wg_setup/models.py`, `tests/unit/test_models.py`
-- **선행 의존성:** 없음 (M1/M2 설계 확정 기반)
-- **핵심 구현 범위:**
-  - `ExitCode` (`0`, `1`, `2`, `3`, `4`, `5`, `6`, `130`) 및 `WgSetupError` 예외 계층(`ValidationError`, `EnvironmentError`, `ConflictError`, `ExecutionError`)
-  - 도메인 모델(`TunnelMode`, `QrFormat`, `ServerMetadata`, `ServerConfig`, `PeerConfig`, `ClientConfig`, `PlanStep`, `ExecutionPlan`, `UndoAction`, `PreflightResult`)
-  - 보안 검증기(`validate_interface_name`, `validate_peer_name`, `validate_no_ini_or_control_chars`, `validate_nic_name`, `validate_ipv4_subnet`, `validate_ipv6_subnet`, `validate_port`, `validate_ssh_ports`, `validate_keepalive`, `validate_endpoint`, `format_endpoint_address`, `validate_allowed_ips_csv`, `validate_dns_csv`)
-- **완료 기준 (`pytest`):** `pytest tests/unit/test_models.py` 통과 (정규식 경계, INI/제어문자 인젝션, IPv4 `/30` 미만·IPv6 `/64`~`/126` 외 거부, `--ssh-port` 개행·범위 거부, `--allowed-ips` 빈 토큰/호스트 비트 거부, `--dns` `none` 혼용·Zone ID `%` 거부, IPv6 Endpoint `[...]:port` 포매팅)
-
-### 예정 구현 마일스톤 로드맵 (M4 ~ M11)
-
-#### M4: 시스템 명령 추상화 & OS/런타임 어댑터 계층
-- **목표:** 호스트 변경 없이 격리·테스트 가능한 `CommandRunner`, `SystemPaths`, OS/TUN/의존성 Preflight, `sysctl`/`systemd`/`apt-get`/`wg syncconf` 실행기를 구현한다.
-- **대상 파일:** `src/wg_setup/system.py`, `tests/unit/test_system.py`
-- **선행 의존성:** M3
-- **핵심 구현 범위:** `SystemPaths`(모든 시스템 경로 오버라이드), `CommandRunner` Protocol / `SubprocessCommandRunner`(`redact_input=True` 비밀 입력 비노출) / `DryRunCommandRunner`, `SystemAdapter`(OS 버전·`/dev/net/tun`·바이너리·인터페이스 활성/유닛 검사, `DEBIAN_FRONTEND=noninteractive`/`stdin=DEVNULL`/`stderr` 캡처 `apt-get`, `sysctl`, `systemctl`, `wg syncconf`)
-- **완료 기준 (`pytest`):** `pytest tests/unit/test_system.py` 통과 (`MockRunner` + `tmp_path` 기반 `SystemPaths`로 OS 판별/Exit `3`, `redact_input=True` 실패 시 `stdin` 비노출, `apt-get` 스트림 격리 검증)
-
-#### M5: 암호화 키 생성 · 원자적 `0700`/`0600` 파일 I/O · 마스킹
+### M5: 암호화 키 생성 · 원자적 `0700`/`0600` 파일 I/O · 마스킹 *(진행 예정)*
 - **목표:** 키 생성 추상화, `0700`/`0600` 원자적 생성(`O_NOFOLLOW`, `O_NONBLOCK`, `fchmod`), `--output` 안전 쓰기, 임시파일/스냅샷 및 비밀키 마스킹을 구현한다.
 - **대상 파일:** `src/wg_setup/crypto.py`, `tests/unit/test_crypto.py`
 - **선행 의존성:** M3, M4
 - **핵심 구현 범위:** `generate_private_key`/`derive_public_key`/`generate_preshared_key`(`redact_input=True`), `ensure_secure_dir`(`0700`), `atomic_write_secure_file`(끝 `/` 거부, `lstat` `S_ISREG`, `O_NONBLOCK|O_NOFOLLOW`, `fstat` 검증, 쓰기 전 `fchmod(0o600)` + `ftruncate(0)`), 비-`.conf` 난수 임시파일(`finally unlink`), `O_NOFOLLOW`/`0600` 스냅샷·아카이브 복사(`shutil.copy` 금지), `redact_config_text`
 - **완료 기준 (`pytest`):** `pytest tests/unit/test_crypto.py` 통과 (`0700`/`0600` 모드 검증, 심볼릭 링크/FIFO/디렉토리/끝 `/` 차단 Exit `2`, 기존 파일 `--force` 미지정 Exit `4`, `0644` 덮어쓰기 시 `0600` 강제 전환)
+
+### 예정 구현 마일스톤 로드맵 (M6 ~ M11)
 
 #### M6: `wg0.conf` SSOT 파서 · 렌더러 · 클라이언트 설정/스트립 생성
 - **목표:** 주석·메타데이터·`unmanaged` 피어를 손실 없이 보존하는 `<iface>.conf` 라인 기반 파서/렌더러, 클라이언트 `.conf` 렌더러, `wg syncconf` 직접 스트립 변환기를 구현한다.
@@ -75,6 +58,14 @@
 - **완료 기준 (`pytest`):** 전체 `pytest` 스위트(`tests/unit` + `tests/integration`) 100% 통과, `python3 -m wg_setup` 실행 검증, 생성 파일 `0700`/`0600` 권한 및 `stdout`/`stderr`/예외 메시지 내 평문 개인키 미유출, 호스트 미변경 검증 완료
 
 ## 3. 완료된 마일스톤
+
+### M4: 시스템 명령 추상화 & OS/런타임 어댑터 계층 *(완료)*
+- [x] `SystemPaths`, `CommandRunner` Protocol / `SubprocessCommandRunner` / `DryRunCommandRunner`, `SystemAdapter` (`src/wg_setup/system.py`) 구현 및 `reviewer` 최종 승인
+- [x] `tests/unit/test_system.py` 25건 단위 테스트 작성 및 통과 (`MockRunner` + `TemporaryDirectory` 격리, 호스트 미변경)
+
+### M3: 도메인 모델 · 보안 입력 검증 *(완료)*
+- [x] `ExitCode`, 예외 계층(`WgEnvironmentError` 포함), 도메인 모델, 보안 입력 검증기 14종 (`src/wg_setup/__init__.py`, `src/wg_setup/models.py`) 구현 및 `reviewer` 최종 승인
+- [x] `tests/unit/test_models.py` 26건 단위 테스트 작성 및 통과
 
 ### M2: 프로그램 동작 단계 및 인터랙티브 흐름 설계 *(완료)*
 - [x] CLI 진입 방식(단독 실행 메뉴 vs 서브커맨드) 및 명령어별 전체 실행 단계 정의
