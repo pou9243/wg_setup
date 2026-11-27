@@ -1,0 +1,1568 @@
+"""Unit tests for wg_setup.service pipelines, UndoStack rollback, SIGINT, and QR/list/show."""
+
+from __future__ import annotations
+
+import base64
+from collections import deque
+from collections.abc import Callable, Mapping, Sequence
+from dataclasses import dataclass
+import io
+import os
+from pathlib import Path
+import signal
+import stat
+import tempfile
+import threading
+import unittest
+from unittest import mock
+
+import wg_setup
+from wg_setup.config import (
+    load_server_config_file,
+    render_client_config,
+    render_server_config,
+    save_server_config_file,
+)
+from wg_setup.crypto import ensure_secure_dir, read_secure_file
+from wg_setup.models import (
+    ClientConfig,
+    ConflictError,
+    DRY_RUN_KEY_PLACEHOLDER,
+    DRY_RUN_SERVER_PUBLIC_KEY_PLACEHOLDER,
+    ExecutionError,
+    ExitCode,
+    FirewallBackend,
+    NOT_STORED_SECRET_VALUE,
+    PeerConfig,
+    QrFormat,
+    REDACTED_VALUE,
+    ServerConfig,
+    ServerMetadata,
+    TunnelMode,
+    UndoStatus,
+    ValidationError,
+    WgEnvironmentError,
+)
+from wg_setup.service import (
+    ExecutionContext,
+    InitOptions,
+    PeerAddOptions,
+    PeerListRow,
+    PeerQrOptions,
+    PeerRemoveOptions,
+    UNSET,
+    UndoCheckpoint,
+    UndoStack,
+    WgInterruptedError,
+    WgRollbackFailedError,
+    WgRollbackSucceededError,
+    build_init_plan,
+    build_peer_add_plan,
+    build_peer_remove_plan,
+    execute_init,
+    execute_peer_add,
+    execute_peer_qr,
+    execute_peer_remove,
+    format_execution_plan,
+    get_status_summary,
+    preflight_init,
+    preflight_peer_add,
+    preflight_peer_qr,
+    preflight_peer_remove,
+    prepare_peer_show,
+    render_peer_show,
+    resolve_qrencode_format,
+    run_init,
+    run_peer_add,
+    run_peer_list,
+    run_peer_qr,
+    run_peer_remove,
+    run_peer_show,
+    verify_init,
+    write_plan_summary,
+)
+from wg_setup.system import CommandResult, DryRunCommandRunner, SystemAdapter, SystemPaths
+
+
+def _key(byte_val: int) -> str:
+    return base64.b64encode(bytes([byte_val]) * 32).decode("ascii")
+
+
+SERVER_PRIV = _key(1)
+SERVER_PUB = _key(2)
+PEER1_PRIV = _key(3)
+PEER1_PUB = _key(4)
+PEER1_PSK = _key(5)
+PEER2_PRIV = _key(6)
+PEER2_PUB = _key(7)
+PEER2_PSK = _key(8)
+UNMANAGED_PUB = _key(9)
+
+
+class EncodedStringIO(io.StringIO):
+    """StringIO double with configurable .encoding for terminal QR tests."""
+
+    def __init__(self, encoding: str = "utf-8") -> None:
+        super().__init__()
+        self._encoding = encoding
+
+    @property
+    def encoding(self) -> str:
+        return self._encoding
+
+
+@dataclass(frozen=True)
+class RecordedCall:
+    args: tuple[str, ...]
+    input_text: str | None
+    check: bool
+    env: dict[str, str] | None
+    redact_input: bool
+    stream_to_stderr: object | None
+
+
+class MockRunner:
+    """Isolated CommandRunner double supporting queues, callbacks, and exact argv inspection."""
+
+    def __init__(
+        self,
+        *,
+        responses: Mapping[
+            tuple[str, ...],
+            CommandResult | Exception | Callable[..., CommandResult],
+        ]
+        | None = None,
+        which_map: Mapping[str, str | None] | None = None,
+        default_returncode: int = 0,
+    ) -> None:
+        self._sticky: dict[
+            tuple[str, ...],
+            CommandResult | Exception | Callable[..., CommandResult],
+        ] = {}
+        self._queues: dict[
+            tuple[str, ...],
+            deque[CommandResult | Exception | Callable[..., CommandResult]],
+        ] = {}
+        if responses:
+            for k, v in responses.items():
+                self._sticky[tuple(k)] = v
+        self.which_map: dict[str, str | None] = dict(which_map) if which_map else {}
+        self.default_returncode = default_returncode
+        self.calls: list[RecordedCall] = []
+
+    def set_response(
+        self,
+        args: Sequence[str],
+        outcome: CommandResult | Exception | Callable[..., CommandResult],
+    ) -> None:
+        self._sticky[tuple(args)] = outcome
+
+    def queue_responses(
+        self,
+        args: Sequence[str],
+        outcomes: Sequence[CommandResult | Exception | Callable[..., CommandResult]],
+    ) -> None:
+        self._queues[tuple(args)] = deque(outcomes)
+
+    def run(
+        self,
+        args: Sequence[str],
+        *,
+        input_text: str | None = None,
+        check: bool = True,
+        env: Mapping[str, str] | None = None,
+        redact_input: bool = False,
+        stream_to_stderr: object | None = None,
+    ) -> CommandResult:
+        args_tuple = tuple(args)
+        self.calls.append(
+            RecordedCall(
+                args=args_tuple,
+                input_text=input_text,
+                check=check,
+                env=dict(env) if env is not None else None,
+                redact_input=redact_input,
+                stream_to_stderr=stream_to_stderr,
+            )
+        )
+        queue = self._queues.get(args_tuple)
+        if queue:
+            outcome = queue.popleft()
+        elif args_tuple in self._sticky:
+            outcome = self._sticky[args_tuple]
+        else:
+            outcome = CommandResult(
+                args=args_tuple,
+                returncode=self.default_returncode,
+                stdout="",
+                stderr="",
+            )
+
+        if isinstance(outcome, Exception):
+            raise outcome
+        if callable(outcome):
+            result = outcome(
+                args_tuple,
+                input_text=input_text,
+                check=check,
+                env=env,
+                redact_input=redact_input,
+                stream_to_stderr=stream_to_stderr,
+            )
+        else:
+            result = outcome
+
+        if stream_to_stderr is not None:
+            if result.stdout:
+                stream_to_stderr.write(result.stdout)  # type: ignore[attr-defined]
+            if result.stderr:
+                stream_to_stderr.write(result.stderr)  # type: ignore[attr-defined]
+            stream_to_stderr.flush()  # type: ignore[attr-defined]
+
+        if check and result.returncode != 0:
+            raise ExecutionError(
+                f"Command '{' '.join(args_tuple)}' failed with exit code {result.returncode}: {result.stderr}"
+            )
+        return result
+
+    def which(self, binary: str) -> str | None:
+        return self.which_map.get(binary)
+
+
+def _setup_isolated_host_files(
+    root: Path,
+    *,
+    os_id: str = "ubuntu",
+    os_version: str = "24.04",
+    tun_available: bool = True,
+    ipv6_available: bool = True,
+    ssh_ports: Sequence[int] = (22,),
+) -> SystemPaths:
+    paths = SystemPaths.under_root(root)
+    paths.os_release.parent.mkdir(parents=True, exist_ok=True)
+    paths.os_release.write_text(f'ID={os_id}\nVERSION_ID="{os_version}"\n', encoding="utf-8")
+
+    paths.sshd_config.parent.mkdir(parents=True, exist_ok=True)
+    if ssh_ports:
+        paths.sshd_config.write_text(
+            "\n".join(f"Port {p}" for p in ssh_ports) + "\n",
+            encoding="utf-8",
+        )
+    else:
+        paths.sshd_config.write_text("# empty sshd_config\n", encoding="utf-8")
+
+    paths.ipv6_disable_proc.parent.mkdir(parents=True, exist_ok=True)
+    paths.ipv6_disable_proc.write_text("0\n" if ipv6_available else "1\n", encoding="utf-8")
+    if ipv6_available:
+        paths.proc_if_inet6.parent.mkdir(parents=True, exist_ok=True)
+        paths.proc_if_inet6.write_text(
+            "00000000000000000000000000000001 01 80 10 80       lo\n",
+            encoding="utf-8",
+        )
+    return paths
+
+
+def _make_system_adapter(
+    root: Path,
+    runner: MockRunner,
+    *,
+    is_root: bool = True,
+    tun_available: bool = True,
+    os_id: str = "ubuntu",
+    os_version: str = "24.04",
+    ipv6_available: bool = True,
+    ssh_ports: Sequence[int] = (22,),
+) -> SystemAdapter:
+    paths = _setup_isolated_host_files(
+        root,
+        os_id=os_id,
+        os_version=os_version,
+        tun_available=tun_available,
+        ipv6_available=ipv6_available,
+        ssh_ports=ssh_ports,
+    )
+
+    real_stat = os.stat
+
+    def fake_stat(path: Path | str) -> os.stat_result:
+        if Path(path) == paths.tun_device:
+            if not tun_available:
+                raise FileNotFoundError(str(path))
+            # Return synthetic character device st_mode (S_IFCHR | 0o666).
+            return os.stat_result((stat.S_IFCHR | 0o666, 0, 0, 1, 0, 0, 0, 0, 0, 0))
+        return real_stat(path)
+
+    return SystemAdapter(
+        runner=runner,
+        paths=paths,
+        geteuid=(lambda: 0) if is_root else (lambda: 1000),
+        stat_fn=fake_stat,
+    )
+
+
+def _standard_system_runner(
+    *,
+    public_ip: str = "93.184.216.34",
+    ext_nic: str = "eth0",
+    wg_installed: bool = True,
+    qrencode_installed: bool = True,
+    has_iptables: bool = True,
+    has_ip6tables: bool = True,
+    has_nft: bool = False,
+    has_ufw: bool = False,
+    ssh_ports: Sequence[int] = (22,),
+    iface_up: bool = False,
+    svc_enabled: bool = False,
+) -> MockRunner:
+    which_map: dict[str, str | None] = {
+        "wg": "/usr/bin/wg" if wg_installed else None,
+        "wg-quick": "/usr/bin/wg-quick" if wg_installed else None,
+        "qrencode": "/usr/bin/qrencode" if qrencode_installed else None,
+        "iptables": "/usr/sbin/iptables" if has_iptables else None,
+        "ip6tables": "/usr/sbin/ip6tables" if has_ip6tables else None,
+        "nft": "/usr/sbin/nft" if has_nft else None,
+        "ufw": "/usr/sbin/ufw" if has_ufw else None,
+        "netfilter-persistent": None,
+    }
+    runner = MockRunner(which_map=which_map, default_returncode=0)
+
+    def handle_wg_genkey(_args: tuple[str, ...], **_kw: object) -> CommandResult:
+        return CommandResult(("wg", "genkey"), 0, f"{SERVER_PRIV}\n", "")
+
+    def handle_wg_pubkey(_args: tuple[str, ...], *, input_text: str | None = None, **_kw: object) -> CommandResult:
+        key = (input_text or "").strip()
+        if key == SERVER_PRIV:
+            return CommandResult(("wg", "pubkey"), 0, f"{SERVER_PUB}\n", "")
+        if key == PEER1_PRIV:
+            return CommandResult(("wg", "pubkey"), 0, f"{PEER1_PUB}\n", "")
+        if key == PEER2_PRIV:
+            return CommandResult(("wg", "pubkey"), 0, f"{PEER2_PUB}\n", "")
+        return CommandResult(("wg", "pubkey"), 0, f"{PEER1_PUB}\n", "")
+
+    def handle_wg_genpsk(_args: tuple[str, ...], **_kw: object) -> CommandResult:
+        return CommandResult(("wg", "genpsk"), 0, f"{PEER1_PSK}\n", "")
+
+    runner.set_response(["wg", "genkey"], handle_wg_genkey)
+    runner.set_response(["wg", "pubkey"], handle_wg_pubkey)
+    runner.set_response(["wg", "genpsk"], handle_wg_genpsk)
+
+    runner.set_response(
+        ["ip", "-4", "route", "show", "default"],
+        CommandResult(("ip", "-4", "route", "show", "default"), 0, f"default via 192.0.2.1 dev {ext_nic}\n", ""),
+    )
+    runner.set_response(
+        ["ip", "-4", "-o", "addr", "show", "dev", ext_nic],
+        CommandResult(
+            ("ip", "-4", "-o", "addr", "show", "dev", ext_nic),
+            0,
+            f"2: {ext_nic}    inet {public_ip}/24 brd 203.0.113.255 scope global {ext_nic}\n",
+            "",
+        ),
+    )
+    runner.set_response(
+        ["ip", "-4", "route", "show"],
+        CommandResult(("ip", "-4", "route", "show"), 0, f"default via 192.0.2.1 dev {ext_nic}\n", ""),
+    )
+    runner.set_response(
+        ["ip", "-6", "route", "show"],
+        CommandResult(("ip", "-6", "route", "show"), 0, "", ""),
+    )
+    runner.set_response(
+        ["wg", "show", "wg0"],
+        CommandResult(("wg", "show", "wg0"), 0 if iface_up else 1, "interface: wg0\n" if iface_up else "", ""),
+    )
+    runner.set_response(
+        ["ip", "link", "show", "wg0"],
+        CommandResult(
+            ("ip", "link", "show", "wg0"),
+            0 if iface_up else 1,
+            "4: wg0: <POINTOPOINT,NOARP,UP,LOWER_UP> mtu 1420\n" if iface_up else "",
+            "",
+        ),
+    )
+    runner.set_response(
+        ["systemctl", "is-enabled", "wg-quick@wg0"],
+        CommandResult(("systemctl", "is-enabled", "wg-quick@wg0"), 0 if svc_enabled else 1, "enabled\n" if svc_enabled else "disabled\n", ""),
+    )
+    runner.set_response(
+        ["systemctl", "is-active", "wg-quick@wg0"],
+        CommandResult(("systemctl", "is-active", "wg-quick@wg0"), 0 if iface_up else 3, "active\n" if iface_up else "inactive\n", ""),
+    )
+    runner.set_response(
+        ["systemctl", "show", "ssh.socket", "-p", "ActiveState", "-p", "UnitFileState", "-p", "Listen"],
+        CommandResult(("systemctl", "show", "ssh.socket", "-p", "ActiveState", "-p", "UnitFileState", "-p", "Listen"), 1, "", ""),
+    )
+    ss_lines = "\n".join(
+        f'LISTEN 0 128 0.0.0.0:{p} 0.0.0.0:* users:(("sshd",pid=100,fd=3))'
+        for p in ssh_ports
+    )
+    runner.set_response(["ss", "-tlnp"], CommandResult(("ss", "-tlnp"), 0, ss_lines + ("\n" if ss_lines else ""), ""))
+    runner.set_response(["ufw", "status"], CommandResult(("ufw", "status"), 0, "Status: inactive\n", ""))
+    runner.set_response(["systemctl", "is-active", "--quiet", "nftables"], CommandResult(("systemctl", "is-active", "--quiet", "nftables"), 3, "", ""))
+    runner.set_response(["systemctl", "is-enabled", "--quiet", "nftables"], CommandResult(("systemctl", "is-enabled", "--quiet", "nftables"), 1, "disabled\n", ""))
+    runner.set_response(["nft", "list", "ruleset"], CommandResult(("nft", "list", "ruleset"), 0, "", ""))
+    runner.set_response(["iptables", "-S"], CommandResult(("iptables", "-S"), 0, "-P INPUT ACCEPT\n-P FORWARD ACCEPT\n-P OUTPUT ACCEPT\n", ""))
+    runner.set_response(["ip6tables", "-S"], CommandResult(("ip6tables", "-S"), 0, "-P INPUT ACCEPT\n-P FORWARD ACCEPT\n-P OUTPUT ACCEPT\n", ""))
+    return runner
+
+
+def _assert_pure_ascii(testcase: unittest.TestCase, text: str) -> None:
+    testcase.assertTrue(text.isascii(), f"Expected pure 7-bit ASCII text, got: {text!r}")
+
+
+def _assert_no_secrets(testcase: unittest.TestCase, text: str, *secrets_list: str) -> None:
+    for secret in secrets_list:
+        if secret:
+            testcase.assertNotIn(secret, text)
+
+
+class TestExceptionsAndExecutionContext(unittest.TestCase):
+    def test_exception_hierarchy_ascii_redaction_and_all_unchanged(self) -> None:
+        self.assertNotIn("WgRollbackSucceededError", wg_setup.__all__)
+        self.assertNotIn("WgRollbackFailedError", wg_setup.__all__)
+        self.assertNotIn("WgInterruptedError", wg_setup.__all__)
+
+        e1 = WgRollbackSucceededError(f"failed with PrivateKey = {SERVER_PRIV} and non-ascii \ud55c\uae00")
+        self.assertIsInstance(e1, ExecutionError)
+        self.assertEqual(e1.exit_code, ExitCode.ROLLBACK_OK)
+        _assert_pure_ascii(self, str(e1))
+        _assert_no_secrets(self, str(e1), SERVER_PRIV)
+        self.assertIn(REDACTED_VALUE, str(e1))
+
+        e2 = WgRollbackFailedError(f"PresharedKey={PEER1_PSK}\nline2")
+        self.assertIsInstance(e2, ExecutionError)
+        self.assertEqual(e2.exit_code, ExitCode.ROLLBACK_FAILED)
+        _assert_pure_ascii(self, str(e2))
+        _assert_no_secrets(self, str(e2), PEER1_PSK)
+        self.assertNotIn("\n", str(e2))
+
+        e3 = WgInterruptedError("interrupted \x1b[31mred")
+        self.assertEqual(e3.exit_code, ExitCode.SIGINT)
+        _assert_pure_ascii(self, str(e3))
+        self.assertNotIn("\x1b", str(e3))
+
+        cp = UndoCheckpoint("step", "Undo \u2603", UndoStatus.ROLLBACK_FAILED, error=f"PrivateKey = {SERVER_PRIV}\nboom")
+        line = cp.format_line()
+        _assert_pure_ascii(self, line)
+        _assert_no_secrets(self, line, SERVER_PRIV)
+        self.assertTrue(line.startswith("[ROLLBACK FAILED] Undo ?: PrivateKey = ***REDACTED*** boom"))
+
+    def test_execution_context_modes_and_implicit_notice_once(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            runner = MockRunner()
+            sys_adapter = _make_system_adapter(root, runner)
+            stdout = io.StringIO()
+            stderr = io.StringIO()
+
+            sys_ctx = ExecutionContext.create(
+                system=sys_adapter,
+                stdout=stdout,
+                stderr=stderr,
+            )
+            self.assertFalse(sys_ctx.implicit_output_only)
+            self.assertFalse(sys_ctx.output_only)
+            self.assertTrue(sys_ctx.is_system_mode)
+            self.assertFalse(sys_ctx.emit_implicit_output_only_notice())
+
+            custom_dir = root / "custom-wg"
+            imp_ctx = ExecutionContext.create(
+                config_dir=custom_dir,
+                system=sys_adapter,
+                stdout=stdout,
+                stderr=stderr,
+            )
+            self.assertTrue(imp_ctx.implicit_output_only)
+            self.assertTrue(imp_ctx.output_only)
+            self.assertFalse(imp_ctx.is_system_mode)
+            self.assertTrue(imp_ctx.emit_implicit_output_only_notice())
+            self.assertFalse(imp_ctx.emit_implicit_output_only_notice())
+            expected_msg = (
+                f"[INFO] Non-system --config-dir '{custom_dir}' specified; "
+                "enabling --output-only mode (host sysctl, firewall, systemd, and interface sync skipped).\n"
+            )
+            self.assertEqual(stderr.getvalue(), expected_msg)
+
+            # Explicit --output-only suppresses implicit notice.
+            err2 = io.StringIO()
+            exp_ctx = ExecutionContext.create(
+                config_dir=custom_dir,
+                output_only=True,
+                system=sys_adapter,
+                stderr=err2,
+            )
+            self.assertFalse(exp_ctx.emit_implicit_output_only_notice())
+            self.assertEqual(err2.getvalue(), "")
+
+            # --dry-run overrides implicit --output-only and wraps runner.
+            err3 = io.StringIO()
+            dry_ctx = ExecutionContext.create(
+                config_dir=custom_dir,
+                dry_run=True,
+                system=sys_adapter,
+                stderr=err3,
+            )
+            self.assertTrue(dry_ctx.dry_run)
+            self.assertIsInstance(dry_ctx.system.runner, DryRunCommandRunner)
+            self.assertFalse(dry_ctx.emit_implicit_output_only_notice())
+            self.assertEqual(err3.getvalue(), "")
+
+
+class TestUndoStackAndTransactionLifecycle(unittest.TestCase):
+    def test_lifo_order_continues_on_hook_failure_and_defers_sigint(self) -> None:
+        order: list[str] = []
+        stderr = io.StringIO()
+        stack = UndoStack(secrets_to_redact=[SERVER_PRIV])
+        stack.record("a", "first step", lambda: order.append("a"))
+        stack.record_not_touched("b", "untouched package")
+
+        def fail_with_secret() -> None:
+            order.append("c")
+            # Simulate SIGINT arriving mid-rollback on main thread.
+            os.kill(os.getpid(), signal.SIGINT)
+            raise RuntimeError(f"boom with PrivateKey = {SERVER_PRIV} and nonascii \u00e9")
+
+        stack.record("c", "third step", fail_with_secret)
+        stack.record("d", "fourth step", lambda: order.append("d"))
+
+        orig_handler = signal.getsignal(signal.SIGINT)
+        checkpoints = stack.rollback(stderr=stderr)
+        self.assertIs(signal.getsignal(signal.SIGINT), orig_handler)
+        self.assertEqual(order, ["d", "c", "a"])
+        self.assertTrue(stack.has_failures)
+        self.assertTrue(stack.sigint_deferred)
+        self.assertEqual([cp.status for cp in checkpoints], [
+            UndoStatus.ROLLED_BACK,
+            UndoStatus.ROLLBACK_FAILED,
+            UndoStatus.NOT_TOUCHED,
+            UndoStatus.ROLLED_BACK,
+        ])
+        out = stderr.getvalue()
+        _assert_pure_ascii(self, out)
+        _assert_no_secrets(self, out, SERVER_PRIV)
+        self.assertIn("[ROLLED BACK] fourth step", out)
+        self.assertIn("[ROLLBACK FAILED] third step:", out)
+        self.assertIn("[NOT TOUCHED] untouched package", out)
+        self.assertIn("[ROLLED BACK] first step", out)
+
+    def test_rollback_safe_in_worker_thread_and_with_sig_ign(self) -> None:
+        stack_thread = UndoStack()
+        stack_thread.record("t", "worker action", lambda: None)
+        err_buf = io.StringIO()
+        results: list[list[UndoCheckpoint]] = []
+
+        def worker() -> None:
+            results.append(stack_thread.rollback(stderr=err_buf))
+
+        th = threading.Thread(target=worker)
+        th.start()
+        th.join()
+        self.assertEqual(len(results), 1)
+        self.assertEqual(results[0][0].status, UndoStatus.ROLLED_BACK)
+
+        orig = signal.getsignal(signal.SIGINT)
+        try:
+            signal.signal(signal.SIGINT, signal.SIG_IGN)
+            stack_ign = UndoStack()
+            stack_ign.record("i", "sigign action", lambda: None)
+            cps = stack_ign.rollback(stderr=io.StringIO())
+            self.assertEqual(cps[0].status, UndoStatus.ROLLED_BACK)
+            self.assertIs(signal.getsignal(signal.SIGINT), signal.SIG_IGN)
+        finally:
+            signal.signal(signal.SIGINT, orig)
+
+    def test_transaction_sigint_and_rollback_failed_priority(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            runner = _standard_system_runner()
+            sys_adapter = _make_system_adapter(root, runner)
+            stderr = io.StringIO()
+            ctx = ExecutionContext.create(
+                config_dir=sys_adapter.paths.default_config_dir,
+                system=sys_adapter,
+                stderr=stderr,
+                snapshot_base_dir=root / "snaps",
+            )
+
+            # 1. KeyboardInterrupt before reversible action -> Exit 130 + cleanup.
+            from wg_setup.service import _run_transaction
+
+            with self.assertRaises(WgInterruptedError) as kb_early:
+                _run_transaction(
+                    ctx,
+                    "early",
+                    lambda _u, snap: (_ for _ in ()).throw(KeyboardInterrupt()),
+                    config_dir_existed_before=False,
+                )
+            self.assertEqual(kb_early.exception.exit_code, ExitCode.SIGINT)
+            self.assertEqual(list((root / "snaps").iterdir()) if (root / "snaps").exists() else [], [])
+
+            # 2. KeyboardInterrupt after reversible action + clean rollback -> Exit 130.
+            def body_kb_after(undo: UndoStack, snap: Path) -> None:
+                ensure_secure_dir(snap, mode=0o700)
+                undo.record("step", "undo step", lambda: None)
+                raise KeyboardInterrupt()
+
+            with self.assertRaises(WgInterruptedError) as kb_after:
+                _run_transaction(
+                    ctx,
+                    "after",
+                    body_kb_after,
+                    config_dir_existed_before=False,
+                )
+            self.assertEqual(kb_after.exception.exit_code, ExitCode.SIGINT)
+            self.assertEqual(list((root / "snaps").iterdir()), [])
+
+            # 3. KeyboardInterrupt after reversible action + rollback failure -> Exit 6 wins over 130!
+            def body_kb_rb_fail(undo: UndoStack, snap: Path) -> None:
+                ensure_secure_dir(snap, mode=0o700)
+
+                def bad_undo() -> None:
+                    raise ExecutionError("undo broken")
+
+                undo.record("step", "broken undo", bad_undo)
+                raise KeyboardInterrupt()
+
+            with self.assertRaises(WgRollbackFailedError) as rb_fail_ctx:
+                _run_transaction(
+                    ctx,
+                    "rfail",
+                    body_kb_rb_fail,
+                    config_dir_existed_before=False,
+                )
+            self.assertEqual(rb_fail_ctx.exception.exit_code, ExitCode.ROLLBACK_FAILED)
+            self.assertIsNotNone(rb_fail_ctx.exception.snapshot_dir)
+            self.assertTrue(rb_fail_ctx.exception.snapshot_dir.exists())  # type: ignore[union-attr]
+            self.assertIn(str(rb_fail_ctx.exception.snapshot_dir), stderr.getvalue())
+
+
+class TestInitPipelineAndRollbacks(unittest.TestCase):
+    def test_init_system_mode_happy_path_and_snapshot_cleanup(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            runner = _standard_system_runner()
+            runner.queue_responses(
+                ["wg", "show", "wg0"],
+                [
+                    CommandResult(("wg", "show", "wg0"), 1, "", ""),  # preflight (inactive)
+                    CommandResult(("wg", "show", "wg0"), 0, "interface: wg0\n", ""),  # verify_init (active)
+                ],
+            )
+            sys_adapter = _make_system_adapter(root, runner)
+            stdout, stderr = io.StringIO(), io.StringIO()
+            ctx = ExecutionContext.create(
+                system=sys_adapter,
+                stdout=stdout,
+                stderr=stderr,
+                non_interactive=True,
+            )
+            res = run_init(ctx, InitOptions(enable_ipv6=True, enable_firewall=True))
+            self.assertTrue(res.verified)
+            self.assertTrue(res.sysctl_applied)
+            self.assertTrue(res.firewall_applied)
+            self.assertTrue(res.service_started)
+            self.assertEqual(res.server_public_key, SERVER_PUB)
+            self.assertEqual(stat.S_IMODE(os.lstat(ctx.config_dir).st_mode), 0o700)
+            self.assertEqual(stat.S_IMODE(os.lstat(ctx.clients_dir).st_mode), 0o700)
+            self.assertEqual(stat.S_IMODE(os.lstat(ctx.config_path).st_mode), 0o600)
+            # Transaction snapshot must be cleaned up.
+            tx_dirs = [p for p in ctx.config_dir.iterdir() if p.name.startswith(".wg-setup-tx-")]
+            self.assertEqual(tx_dirs, [])
+            loaded = load_server_config_file(ctx.config_path, require_metadata=True)
+            self.assertEqual(loaded.metadata.ipv6_subnet, "fd42:42:42::/64")
+            _assert_no_secrets(self, stdout.getvalue() + stderr.getvalue(), SERVER_PRIV)
+            _assert_pure_ascii(self, stderr.getvalue())
+
+    def test_init_rollbacks_at_sysctl_firewall_service_and_verify_with_empty_dir_cleanup(self) -> None:
+        # 1. Step 4 sysctl failure cleans up files AND newly created empty config_dir.
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            runner = _standard_system_runner()
+            runner.set_response(["sysctl", "-p", str(root / "etc/sysctl.d/99-wg-setup.conf")], CommandResult(("sysctl",), 1, "", "sysctl error"))
+            sys_adapter = _make_system_adapter(root, runner)
+            stderr = io.StringIO()
+            ctx = ExecutionContext.create(system=sys_adapter, stderr=stderr, non_interactive=True)
+            with self.assertRaises(WgRollbackSucceededError) as err_ctx:
+                run_init(ctx, InitOptions())
+            self.assertEqual(err_ctx.exception.exit_code, ExitCode.ROLLBACK_OK)
+            self.assertFalse(ctx.config_dir.exists())
+            self.assertIn("[ROLLED BACK]", stderr.getvalue())
+
+        # 2. Step 5 firewall failure rolls back sysctl + files.
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            runner = _standard_system_runner()
+            runner.set_response(["iptables", "-P", "INPUT", "DROP"], CommandResult(("iptables",), 1, "", "fw fail"))
+            sys_adapter = _make_system_adapter(root, runner)
+            stderr = io.StringIO()
+            ctx = ExecutionContext.create(system=sys_adapter, stderr=stderr, non_interactive=True)
+            with self.assertRaises(WgRollbackSucceededError) as err_ctx:
+                run_init(ctx, InitOptions(enable_firewall=True))
+            self.assertEqual(err_ctx.exception.exit_code, ExitCode.ROLLBACK_OK)
+            self.assertFalse(ctx.config_dir.exists())
+            self.assertFalse(sys_adapter.paths.sysctl_conf_path.exists())
+
+        # 3. Step 6 service enable/start failure rolls back firewall + sysctl + files.
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            runner = _standard_system_runner()
+            runner.set_response(["systemctl", "enable", "--now", "wg-quick@wg0"], CommandResult(("systemctl",), 1, "", "systemd fail"))
+            sys_adapter = _make_system_adapter(root, runner)
+            stderr = io.StringIO()
+            ctx = ExecutionContext.create(system=sys_adapter, stderr=stderr, non_interactive=True)
+            with self.assertRaises(WgRollbackSucceededError) as err_ctx:
+                run_init(ctx, InitOptions(enable_firewall=True))
+            self.assertEqual(err_ctx.exception.exit_code, ExitCode.ROLLBACK_OK)
+            self.assertFalse(ctx.config_dir.exists())
+
+        # 4. Verify (wg show) failure rolls back Step 6 -> Step 5 -> Step 4 -> Step 3 in LIFO order.
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            runner = _standard_system_runner(iface_up=False)
+            sys_adapter = _make_system_adapter(root, runner)
+            stderr = io.StringIO()
+            ctx = ExecutionContext.create(system=sys_adapter, stderr=stderr, non_interactive=True)
+            with self.assertRaises(WgRollbackSucceededError) as err_ctx:
+                run_init(ctx, InitOptions(enable_firewall=True))
+            self.assertEqual(err_ctx.exception.exit_code, ExitCode.ROLLBACK_OK)
+            self.assertIn(("systemctl", "disable", "--now", "wg-quick@wg0"), [c.args for c in runner.calls])
+            self.assertFalse(ctx.config_dir.exists())
+
+    def test_init_force_was_up_false_was_enabled_true_rollback_and_archive_preserved(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            runner = _standard_system_runner(iface_up=False, svc_enabled=True)
+            sys_adapter = _make_system_adapter(root, runner)
+            old_server = ServerConfig(
+                interface_name="wg0",
+                addresses=["10.9.0.1/24"],
+                listen_port=51820,
+                private_key=SERVER_PRIV,
+                metadata=ServerMetadata(endpoint="203.0.113.1", client_dir=str(sys_adapter.paths.default_config_dir / "clients")),
+            )
+            ensure_secure_dir(sys_adapter.paths.default_config_dir, mode=0o700)
+            save_server_config_file(sys_adapter.paths.default_config_dir / "wg0.conf", old_server)
+            ensure_secure_dir(sys_adapter.paths.default_config_dir / "clients", mode=0o700)
+            (sys_adapter.paths.default_config_dir / "clients/oldpeer.conf").write_text("[Interface]\nPrivateKey = " + PEER1_PRIV + "\n", encoding="utf-8")
+            os.chmod(sys_adapter.paths.default_config_dir / "clients/oldpeer.conf", 0o600)
+
+            # Fail at Step 4 (sysctl) so Step 3 (files) and Step 2 (service state) must roll back in LIFO order.
+            runner.set_response(
+                ["sysctl", "-p", str(sys_adapter.paths.sysctl_conf_path)],
+                CommandResult(("sysctl",), 1, "", "sysctl failure"),
+            )
+
+            # Without --force must raise ConflictError Exit 4.
+            ctx_noforce = ExecutionContext.create(system=sys_adapter, stderr=io.StringIO(), non_interactive=True)
+            with self.assertRaises(ConflictError) as nf_ctx:
+                run_init(ctx_noforce, InitOptions(force=False))
+            self.assertEqual(nf_ctx.exception.exit_code, ExitCode.CONFLICT_ERROR)
+
+            # Track exact order of file restore vs systemctl enable.
+            stderr = io.StringIO()
+            ctx = ExecutionContext.create(system=sys_adapter, stderr=stderr, non_interactive=True)
+            with self.assertRaises(WgRollbackSucceededError) as rb_ctx:
+                run_init(ctx, InitOptions(force=True, subnet="10.10.0.0/24"))
+            self.assertEqual(rb_ctx.exception.exit_code, ExitCode.ROLLBACK_OK)
+
+            # Old wg0.conf and clients/oldpeer.conf restored!
+            restored_server = load_server_config_file(ctx.config_path)
+            self.assertEqual(restored_server.addresses, ["10.9.0.1/24"])
+            self.assertTrue((ctx.clients_dir / "oldpeer.conf").exists())
+
+            # Archive under backups/wg0-<ts>/ must still exist with 0700/0600!
+            archives = list(ctx.backups_dir.iterdir())
+            self.assertEqual(len(archives), 1)
+            self.assertTrue(archives[0].name.startswith("wg0-"))
+            self.assertTrue((archives[0] / "wg0.conf").exists())
+            self.assertTrue((archives[0] / "clients/oldpeer.conf").exists())
+
+            # Verify restore_service_state enabled wg-quick@wg0 WITHOUT --now or start!
+            call_args = [c.args for c in runner.calls]
+            self.assertIn(("systemctl", "enable", "wg-quick@wg0"), call_args)
+            self.assertNotIn(("systemctl", "enable", "--now", "wg-quick@wg0"), call_args)
+            self.assertNotIn(("systemctl", "start", "wg-quick@wg0"), call_args)
+
+            # Verify LIFO report order: restore_files before restore_service_state before archive_config [NOT TOUCHED].
+            report_lines = [cp.format_line() for cp in rb_ctx.exception.checkpoints]
+            idx_files = next(i for i, ln in enumerate(report_lines) if "Restore" in ln and "wg0.conf" in ln)
+            idx_svc = next(i for i, ln in enumerate(report_lines) if "Restore wg-quick@wg0 state" in ln)
+            idx_arch = next(i for i, ln in enumerate(report_lines) if "[NOT TOUCHED]" in ln and "Archived" in ln)
+            self.assertLess(idx_files, idx_svc)
+            self.assertLess(idx_svc, idx_arch)
+
+    def test_init_then_first_peer_failure_preserves_init(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            runner = _standard_system_runner(iface_up=False)
+            # Make init verification succeed (wg show returns 0 after systemctl enable --now).
+            runner.queue_responses(
+                ["wg", "show", "wg0"],
+                [
+                    CommandResult(("wg", "show", "wg0"), 1, "", ""),  # preflight init
+                    CommandResult(("wg", "show", "wg0"), 0, "interface: wg0\n", ""),  # verify init
+                    CommandResult(("wg", "show", "wg0"), 0, "interface: wg0\n", ""),  # preflight peer add (up)
+                    CommandResult(("wg", "show", "wg0"), 0, "interface: wg0\n", ""),  # peer add rollback check
+                ],
+            )
+            sys_adapter = _make_system_adapter(root, runner)
+            stderr = io.StringIO()
+            ctx = ExecutionContext.create(system=sys_adapter, stderr=stderr, non_interactive=True)
+
+            init_res = run_init(ctx, InitOptions())
+            self.assertTrue(init_res.verified)
+            init_conf_text = read_secure_file(ctx.config_path)
+
+            # Now first peer add fails during wg syncconf -> peer add rolls back, init remains untouched!
+            runner.set_response(
+                ["wg", "syncconf", "wg0", str(ctx.config_dir / ".wg0.syncconf")],
+                CommandResult(("wg", "syncconf"), 0, "", ""),
+            )
+            orig_run = runner.run
+
+            def fail_syncconf(args: Sequence[str], **kw: object) -> CommandResult:
+                if tuple(args[:2]) == ("wg", "syncconf"):
+                    raise ExecutionError("syncconf rejected")
+                return orig_run(args, **kw)
+
+            with mock.patch.object(runner, "run", side_effect=fail_syncconf):
+                with self.assertRaises(WgRollbackSucceededError):
+                    run_peer_add(ctx, PeerAddOptions(name="alice"))
+
+            self.assertEqual(read_secure_file(ctx.config_path), init_conf_text)
+            self.assertFalse(ctx.client_config_path("alice").exists())
+
+    def test_init_dry_run_missing_wg_non_root_and_output_only_priority(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            runner = _standard_system_runner(wg_installed=False)
+            sys_adapter = _make_system_adapter(root, runner, is_root=False, tun_available=False, os_id="arch", os_version="rolling")
+            stdout, stderr = io.StringIO(), io.StringIO()
+            custom_dir = root / "isolated-dir"
+            ctx = ExecutionContext.create(
+                config_dir=custom_dir,
+                dry_run=True,
+                output_only=True,
+                system=sys_adapter,
+                stdout=stdout,
+                stderr=stderr,
+                non_interactive=True,
+            )
+            res = run_init(ctx, InitOptions(endpoint="203.0.113.5", auto_install_deps=True))
+            self.assertTrue(res.dry_run)
+            self.assertFalse(custom_dir.exists())
+            out = stdout.getvalue()
+            self.assertIn("[DRY-RUN: requires wireguard-tools (wg, wg-quick)]", out)
+            self.assertIn(DRY_RUN_KEY_PLACEHOLDER, out)
+            self.assertNotIn("apt-get", str([c.args for c in runner.calls]))
+            self.assertEqual(stderr.getvalue(), "")
+
+    def test_init_output_only_and_auto_install_deps_behavior(self) -> None:
+        # 1. Implicit --output-only forbids apt-get even with --auto-install-deps.
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            runner = _standard_system_runner(wg_installed=False)
+            sys_adapter = _make_system_adapter(root, runner, is_root=False)
+            ctx = ExecutionContext.create(
+                config_dir=root / "non-sys",
+                system=sys_adapter,
+                stderr=io.StringIO(),
+                non_interactive=True,
+            )
+            with self.assertRaises(WgEnvironmentError) as env_ctx:
+                run_init(ctx, InitOptions(endpoint="203.0.113.9", auto_install_deps=True))
+            self.assertEqual(env_ctx.exception.exit_code, ExitCode.ENV_ERROR)
+            self.assertFalse(any(c.args[0] == "apt-get" for c in runner.calls))
+
+        # 2. System mode --auto-install-deps: Preflight only detects, Execute installs to stderr,
+        #    and rollback leaves [NOT TOUCHED] Installed packages retained.
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            runner = _standard_system_runner(wg_installed=False)
+            sys_adapter = _make_system_adapter(root, runner)
+            stdout, stderr = io.StringIO(), io.StringIO()
+            ctx = ExecutionContext.create(
+                system=sys_adapter,
+                stdout=stdout,
+                stderr=stderr,
+                non_interactive=True,
+            )
+            opts = InitOptions(auto_install_deps=True)
+            pre = preflight_init(ctx, opts)
+            self.assertEqual(pre.missing_packages, ["wireguard-tools"])
+            self.assertFalse(any(c.args[0] == "apt-get" for c in runner.calls))
+
+            plan = build_init_plan(ctx, opts, pre)
+            self.assertIn("install_deps", [s.step_id for s in plan.execution_plan.steps])
+
+            runner.set_response(
+                ["apt-get", "install", "-y", "-qq", "wireguard-tools"],
+                CommandResult(("apt-get",), 0, "Setting up wireguard-tools...\n", ""),
+            )
+            runner.set_response(
+                ["sysctl", "-p", str(sys_adapter.paths.sysctl_conf_path)],
+                CommandResult(("sysctl",), 1, "", "sysctl failed"),
+            )
+
+            with self.assertRaises(WgRollbackSucceededError) as rb_ctx:
+                execute_init(ctx, opts, pre, plan)
+
+            apt_calls = [c for c in runner.calls if c.args[0] == "apt-get"]
+            self.assertEqual(len(apt_calls), 2)
+            for call in apt_calls:
+                self.assertEqual(call.env, {"DEBIAN_FRONTEND": "noninteractive", "LC_ALL": "C"})
+                self.assertIsNone(call.input_text)
+                self.assertIs(call.stream_to_stderr, stderr)
+            self.assertEqual(stdout.getvalue(), "")
+            self.assertIn("Setting up wireguard-tools...", stderr.getvalue())
+            self.assertIn("[NOT TOUCHED] Installed packages retained: wireguard-tools", stderr.getvalue())
+            self.assertTrue(
+                any(cp.status == UndoStatus.NOT_TOUCHED and "wireguard-tools" in cp.description for cp in rb_ctx.exception.checkpoints)
+            )
+
+
+def _write_sample_server(
+    ctx: ExecutionContext,
+    *,
+    tunnel_mode: TunnelMode = TunnelMode.FULL,
+    allowed_ips: list[str] | None = None,
+    dns: list[str] | None = None,
+    endpoint: str = "2001:db8::1",
+    ipv6_subnet: str | None = "fd42:42:42::/64",
+    use_psk: bool = True,
+    store_client_key: bool = True,
+    peers: list[PeerConfig] | None = None,
+) -> ServerConfig:
+    if allowed_ips is None:
+        if tunnel_mode == TunnelMode.FULL:
+            allowed_ips = ["0.0.0.0/0", "::/0"] if ipv6_subnet else ["0.0.0.0/0"]
+        else:
+            allowed_ips = ["10.8.0.0/24", ipv6_subnet] if ipv6_subnet else ["10.8.0.0/24"]
+
+    addresses = ["10.8.0.1/24"]
+    if ipv6_subnet:
+        addresses.append("fd42:42:42::1/64")
+
+    server = ServerConfig(
+        interface_name=ctx.interface_name,
+        addresses=addresses,
+        listen_port=51820,
+        private_key=SERVER_PRIV,
+        post_up=["iptables -t nat -A POSTROUTING -s 10.8.0.0/24 -o eth0 -j MASQUERADE"],
+        post_down=["iptables -t nat -D POSTROUTING -s 10.8.0.0/24 -o eth0 -j MASQUERADE 2>/dev/null || true"],
+        metadata=ServerMetadata(
+            version=1,
+            tunnel_mode=tunnel_mode,
+            allowed_ips=allowed_ips,
+            dns=dns,
+            endpoint=endpoint,
+            client_dir=str(ctx.clients_dir),
+            use_psk=use_psk,
+            keepalive=25,
+            store_client_key=store_client_key,
+            ipv6_subnet=ipv6_subnet,
+        ),
+        peers=peers or [],
+    )
+    ensure_secure_dir(ctx.config_dir, mode=0o700)
+    ensure_secure_dir(ctx.clients_dir, mode=0o700)
+    save_server_config_file(ctx.config_path, server, config_dir=ctx.config_dir, check_managed_dir=True)
+    return server
+
+
+class TestPeerAddRemovePipelines(unittest.TestCase):
+    def test_peer_add_ssot_inheritance_overrides_dns_none_and_ipv6_endpoint(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            runner = _standard_system_runner()
+            sys_adapter = _make_system_adapter(root, runner, is_root=False)
+            ctx = ExecutionContext.create(
+                config_dir=root / "out-cfg",
+                system=sys_adapter,
+                stdout=io.StringIO(),
+                stderr=io.StringIO(),
+                non_interactive=True,
+            )
+            _write_sample_server(
+                ctx,
+                tunnel_mode=TunnelMode.FULL,
+                dns=["1.1.1.1"],
+                endpoint="2001:db8::1",
+                ipv6_subnet="fd42:42:42::/64",
+            )
+
+            # 1. full + --allowed-ips must raise ValidationError Exit 2.
+            with self.assertRaises(ValidationError) as conflict_ctx:
+                run_peer_add(ctx, PeerAddOptions(name="bad", allowed_ips="192.168.10.0/24"))
+            self.assertEqual(conflict_ctx.exception.exit_code, ExitCode.USAGE_ERROR)
+
+            # 2. full -> split without --allowed-ips recalculates to VPN subnets, DNS=none omits DNS line.
+            res1 = run_peer_add(ctx, PeerAddOptions(name="alice", tunnel_mode=TunnelMode.SPLIT, dns=None))
+            self.assertEqual(res1.client_config.allowed_ips, ["10.8.0.0/24", "fd42:42:42::/64"])
+            self.assertIsNone(res1.client_config.dns)
+            alice_text = read_secure_file(ctx.client_config_path("alice"))
+            self.assertNotIn("DNS =", alice_text)
+            self.assertIn("Endpoint = [2001:db8::1]:51820", alice_text)
+
+            # 3. split SSOT + --allowed-ips merges [vpn_v4, vpn_v6, custom].
+            _write_sample_server(
+                ctx,
+                tunnel_mode=TunnelMode.SPLIT,
+                allowed_ips=["10.8.0.0/24", "fd42:42:42::/64", "192.168.1.0/24"],
+                dns=None,
+                endpoint="2001:db8::1",
+                ipv6_subnet="fd42:42:42::/64",
+            )
+            res2 = run_peer_add(ctx, PeerAddOptions(name="bob", allowed_ips="172.16.0.0/16"))
+            self.assertEqual(
+                res2.client_config.allowed_ips,
+                ["10.8.0.0/24", "fd42:42:42::/64", "172.16.0.0/16"],
+            )
+            bob_text = read_secure_file(ctx.client_config_path("bob"))
+            self.assertNotIn("DNS =", bob_text)
+
+    def test_peer_add_dry_run_wg_missing_and_wg_present_delegation(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            # Case A: wg missing -> <DRY_RUN_SERVER_PUBLIC_KEY>
+            runner_nowg = _standard_system_runner(wg_installed=False, qrencode_installed=False)
+            sys_nowg = _make_system_adapter(root, runner_nowg, is_root=False)
+            out_a, err_a = io.StringIO(), io.StringIO()
+            ctx_a = ExecutionContext.create(
+                config_dir=root / "cfg-a",
+                dry_run=True,
+                system=sys_nowg,
+                stdout=out_a,
+                stderr=err_a,
+                non_interactive=True,
+            )
+            _write_sample_server(ctx_a, dns=["1.1.1.1"], endpoint="vpn.example.com", ipv6_subnet=None)
+            res_a = run_peer_add(ctx_a, PeerAddOptions(name="alice", qr=True))
+            self.assertTrue(res_a.dry_run)
+            self.assertFalse(ctx_a.client_config_path("alice").exists())
+            self.assertIn(DRY_RUN_SERVER_PUBLIC_KEY_PLACEHOLDER, out_a.getvalue())
+            self.assertIn(DRY_RUN_KEY_PLACEHOLDER, out_a.getvalue())
+            self.assertIn("[DRY-RUN: requires wireguard-tools (wg)]", out_a.getvalue())
+            self.assertIn("[DRY-RUN: requires qrencode]", out_a.getvalue())
+            _assert_no_secrets(self, out_a.getvalue() + err_a.getvalue(), SERVER_PRIV)
+
+            # Case B: wg present -> DryRunCommandRunner delegates wg pubkey cleanly.
+            runner_wg = _standard_system_runner(wg_installed=True)
+            sys_wg = _make_system_adapter(root, runner_wg, is_root=False)
+            out_b = io.StringIO()
+            ctx_b = ExecutionContext.create(
+                config_dir=root / "cfg-b",
+                dry_run=True,
+                system=sys_wg,
+                stdout=out_b,
+                stderr=io.StringIO(),
+                non_interactive=True,
+            )
+            _write_sample_server(ctx_b, dns=["1.1.1.1"], endpoint="203.0.113.10", ipv6_subnet=None)
+            run_peer_add(ctx_b, PeerAddOptions(name="alice"))
+            self.assertIn(SERVER_PUB, out_b.getvalue())
+            self.assertEqual(ctx_b.system.runner.recorded_commands, [])  # type: ignore[attr-defined]
+
+    def test_peer_add_output_dual_save_no_store_validation_and_rollback(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            runner = _standard_system_runner()
+            sys_adapter = _make_system_adapter(root, runner, is_root=False)
+            out_dir = root / "exports"
+            out_dir.mkdir()
+            ctx = ExecutionContext.create(
+                config_dir=root / "cfg",
+                system=sys_adapter,
+                stdout=io.StringIO(),
+                stderr=io.StringIO(),
+                non_interactive=True,
+            )
+            _write_sample_server(ctx, endpoint="203.0.113.10", ipv6_subnet=None)
+
+            # --no-store-client-key without --qr or --output in --non-interactive -> Exit 2.
+            with self.assertRaises(ValidationError) as ns_ctx:
+                run_peer_add(ctx, PeerAddOptions(name="bad", store_client_key=False))
+            self.assertEqual(ns_ctx.exception.exit_code, ExitCode.USAGE_ERROR)
+
+            # Bad --output targets -> Exit 2 / Exit 4.
+            with self.assertRaises(ValidationError):
+                run_peer_add(ctx, PeerAddOptions(name="bad2", output_path=f"{out_dir}/"))
+            with self.assertRaises(ConflictError):
+                run_peer_add(ctx, PeerAddOptions(name="bad3", output_path=str(ctx.clients_dir / "bad3.conf")))
+
+            # Dual save: both clients/alice.conf and external output written with 0600.
+            ext1 = out_dir / "alice.conf"
+            run_peer_add(ctx, PeerAddOptions(name="alice", output_path=ext1))
+            self.assertEqual(stat.S_IMODE(os.lstat(ctx.client_config_path("alice")).st_mode), 0o600)
+            self.assertEqual(stat.S_IMODE(os.lstat(ext1).st_mode), 0o600)
+            self.assertEqual(read_secure_file(ctx.client_config_path("alice")), read_secure_file(ext1))
+
+            # --no-store-client-key + --output saves ONLY external file.
+            ext2 = out_dir / "bob.conf"
+            res2 = run_peer_add(ctx, PeerAddOptions(name="bob", store_client_key=False, output_path=ext2))
+            self.assertIsNone(res2.client_config_path)
+            self.assertFalse(ctx.client_config_path("bob").exists())
+            self.assertTrue(ext2.exists())
+
+            # --output --force overwrite followed by QR failure rolls back external file too!
+            ext2.write_text("OLD_EXT_CONTENT\n", encoding="utf-8")
+            os.chmod(ext2, 0o600)
+            runner.set_response(["qrencode", "-t", "ASCII"], CommandResult(("qrencode",), 1, "", "qr error"))
+            before_srv = read_secure_file(ctx.config_path)
+            with self.assertRaises(WgRollbackSucceededError):
+                run_peer_add(
+                    ctx,
+                    PeerAddOptions(
+                        name="carol",
+                        store_client_key=False,
+                        output_path=ext2,
+                        force=True,
+                        qr=True,
+                        qr_format=QrFormat.ASCII,
+                    ),
+                )
+            self.assertEqual(read_secure_file(ext2), "OLD_EXT_CONTENT\n")
+            self.assertEqual(read_secure_file(ctx.config_path), before_srv)
+
+    def test_peer_add_and_remove_live_syncconf_temp_cleanup_and_onetime_qr_rollback(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            runner = _standard_system_runner(iface_up=True)
+            sys_adapter = _make_system_adapter(root, runner, is_root=True)
+            stdout, stderr = EncodedStringIO("utf-8"), io.StringIO()
+            ctx = ExecutionContext.create(
+                system=sys_adapter,
+                stdout=stdout,
+                stderr=stderr,
+                non_interactive=True,
+                env={"TERM": "xterm-256color"},
+            )
+            _write_sample_server(ctx, endpoint="203.0.113.10", ipv6_subnet=None)
+
+            captured_syncconf: list[tuple[tuple[str, ...], str]] = []
+
+            def handle_syncconf(args: tuple[str, ...], **_kw: object) -> CommandResult:
+                tmp_file = Path(args[3])
+                self.assertEqual(stat.S_IMODE(os.lstat(tmp_file).st_mode), 0o600)
+                self.assertRegex(tmp_file.name, r"^\.wg0\.syncconf\.[0-9a-f]+\.tmp$")
+                captured_syncconf.append((args, read_secure_file(tmp_file)))
+                return CommandResult(args, 0, "", "")
+
+            # MockRunner matches exact tuple, so intercept via runner.run wrapper.
+            orig_run = runner.run
+            fail_qr = [False]
+
+            def custom_run(args: Sequence[str], **kw: object) -> CommandResult:
+                if tuple(args[:2]) == ("wg", "syncconf"):
+                    return handle_syncconf(tuple(args), **kw)
+                if args[0] == "qrencode":
+                    if fail_qr[0]:
+                        raise ExecutionError("qrencode failed")
+                    return CommandResult(tuple(args), 0, "QR_OUTPUT_DATA\n", "")
+                return orig_run(args, **kw)
+
+            with mock.patch.object(runner, "run", side_effect=custom_run):
+                # 1. Successful peer add with live wg syncconf + QR.
+                add_res = run_peer_add(ctx, PeerAddOptions(name="alice", qr=True))
+                self.assertTrue(add_res.syncconf_applied)
+                self.assertTrue(add_res.qr_printed)
+                self.assertEqual(len(captured_syncconf), 1)
+                stripped_sent = captured_syncconf[0][1]
+                self.assertNotIn("PostUp", stripped_sent)
+                self.assertNotIn("Address =", stripped_sent)
+                self.assertNotIn("# WG_SETUP_", stripped_sent)
+                # Temp syncconf file must be unlinked in finally.
+                self.assertFalse(Path(captured_syncconf[0][0][3]).exists())
+                self.assertIn("QR_OUTPUT_DATA", stdout.getvalue())
+                self.assertIn("[WARN] QR encodes client PrivateKey; clear terminal after scanning.", stderr.getvalue())
+
+                # 2. One-time QR failure rolls back files AND re-syncs live interface!
+                fail_qr[0] = True
+                before_bob = read_secure_file(ctx.config_path)
+                with self.assertRaises(WgRollbackSucceededError):
+                    run_peer_add(ctx, PeerAddOptions(name="bob", qr=True))
+                self.assertEqual(read_secure_file(ctx.config_path), before_bob)
+                self.assertFalse(ctx.client_config_path("bob").exists())
+                self.assertEqual(len(captured_syncconf), 3)  # 1 (alice) + 1 (bob fwd) + 1 (bob rollback)
+                self.assertNotIn(PEER2_PUB, captured_syncconf[2][1])
+
+                # 3. peer remove active interface -> removes peer + file + wg syncconf.
+                with self.assertRaises(ValidationError):
+                    run_peer_remove(ctx, PeerRemoveOptions(name="alice", yes=False))
+                rem_res = run_peer_remove(ctx, PeerRemoveOptions(name="alice", yes=True))
+                self.assertTrue(rem_res.syncconf_applied)
+                self.assertTrue(rem_res.verified)
+                self.assertFalse(ctx.client_config_path("alice").exists())
+                self.assertEqual(len(load_server_config_file(ctx.config_path).peers), 0)
+
+    def test_peer_remove_unmanaged_and_down_interface_warning(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            runner = _standard_system_runner(iface_up=False)
+            sys_adapter = _make_system_adapter(root, runner, is_root=True)
+            stderr = io.StringIO()
+            ctx = ExecutionContext.create(
+                system=sys_adapter,
+                stderr=stderr,
+                non_interactive=True,
+            )
+            _write_sample_server(
+                ctx,
+                endpoint="203.0.113.10",
+                ipv6_subnet=None,
+                peers=[
+                    PeerConfig(
+                        public_key=UNMANAGED_PUB,
+                        managed=False,
+                        allowed_ips=["10.8.0.5/32"],
+                        raw_lines=["[Peer]", f"PublicKey = {UNMANAGED_PUB}", "AllowedIPs = 10.8.0.5/32"],
+                    ),
+                    PeerConfig(
+                        public_key=PEER1_PUB,
+                        name="alice",
+                        managed=True,
+                        allowed_ips=["10.8.0.2/32"],
+                    ),
+                ],
+            )
+            with self.assertRaises(ConflictError):
+                run_peer_remove(ctx, PeerRemoveOptions(name="unknown", yes=True))
+            rem = run_peer_remove(ctx, PeerRemoveOptions(name="alice", yes=True))
+            self.assertFalse(rem.syncconf_applied)
+            self.assertIn("[WARN] Interface 'wg0' not synchronized", stderr.getvalue())
+
+
+class TestPeerListShowQrAndStatus(unittest.TestCase):
+    def test_status_summary_peer_list_and_warnings(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            runner = _standard_system_runner(iface_up=True, svc_enabled=True, ssh_ports=(22, 2222))
+            sys_adapter = _make_system_adapter(root, runner, is_root=True, ssh_ports=(22, 2222))
+            stdout, stderr = io.StringIO(), io.StringIO()
+            ctx = ExecutionContext.create(
+                system=sys_adapter,
+                stdout=stdout,
+                stderr=stderr,
+                non_interactive=True,
+            )
+            _write_sample_server(
+                ctx,
+                endpoint="203.0.113.10",
+                ipv6_subnet=None,
+                peers=[
+                    PeerConfig(
+                        public_key=PEER1_PUB,
+                        name="alice",
+                        managed=True,
+                        preshared_key=PEER1_PSK,
+                        allowed_ips=["10.8.0.2/32"],
+                    ),
+                    PeerConfig(
+                        public_key=PEER2_PUB,
+                        name="bob",
+                        managed=True,
+                        allowed_ips=["10.8.0.3/32"],
+                    ),
+                    PeerConfig(
+                        public_key=UNMANAGED_PUB,
+                        managed=False,
+                        allowed_ips=["10.8.0.9/32"],
+                        raw_lines=["[Peer]", f"PublicKey = {UNMANAGED_PUB}", "AllowedIPs = 10.8.0.9/32"],
+                    ),
+                ],
+            )
+            (ctx.clients_dir / "alice.conf").write_text(
+                f"[Interface]\nPrivateKey = {PEER1_PRIV}\nAddress = 10.8.0.2/32\n\n"
+                f"[Peer]\nPublicKey = {SERVER_PUB}\nPresharedKey = {PEER1_PSK}\nAllowedIPs = 0.0.0.0/0\nEndpoint = 203.0.113.10:51820\n",
+                encoding="utf-8",
+            )
+            os.chmod(ctx.clients_dir / "alice.conf", 0o600)
+            (ctx.clients_dir / "ghost.conf").write_text(f"[Interface]\nPrivateKey = {PEER2_PRIV}\n", encoding="utf-8")
+            os.chmod(ctx.clients_dir / "ghost.conf", 0o600)
+
+            summary = get_status_summary(ctx)
+            self.assertEqual(summary.managed_peers, 2)
+            self.assertEqual(summary.unmanaged_peers, 1)
+            self.assertEqual(summary.ssh_ports, [22, 2222])
+            self.assertTrue(summary.interface_active)
+
+            list_res = run_peer_list(ctx)
+            self.assertEqual(
+                list_res.rows,
+                [
+                    PeerListRow("alice", "10.8.0.2/32", True, True),
+                    PeerListRow("bob", "10.8.0.3/32", True, False),
+                    PeerListRow("(unmanaged)", "10.8.0.9/32", False, False),
+                ],
+            )
+            self.assertEqual(list_res.orphan_files, ["ghost.conf"])
+            table = stdout.getvalue()
+            _assert_pure_ascii(self, table)
+            self.assertIn("NAME", table)
+            self.assertIn("KEY_STORED", table)
+            self.assertIn("(unmanaged)", table)
+            self.assertIn("ghost.conf", stderr.getvalue())
+            self.assertIn("unmanaged", stderr.getvalue().lower())
+            _assert_no_secrets(self, table + stderr.getvalue(), SERVER_PRIV, PEER1_PRIV, PEER1_PSK, PEER2_PRIV)
+
+    def test_peer_show_masked_unstored_metadata_and_reveal_secrets(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            runner = _standard_system_runner()
+            sys_adapter = _make_system_adapter(root, runner, is_root=False)
+            out1 = io.StringIO()
+            ctx = ExecutionContext.create(
+                config_dir=root / "cfg",
+                system=sys_adapter,
+                stdout=out1,
+                stderr=io.StringIO(),
+            )
+            _write_sample_server(
+                ctx,
+                endpoint="203.0.113.10",
+                ipv6_subnet=None,
+                peers=[
+                    PeerConfig(public_key=PEER1_PUB, name="alice", managed=True, preshared_key=PEER1_PSK, allowed_ips=["10.8.0.2/32"]),
+                    PeerConfig(public_key=PEER2_PUB, name="bob", managed=True, preshared_key=PEER2_PSK, allowed_ips=["10.8.0.3/32"]),
+                ],
+            )
+            (ctx.clients_dir / "alice.conf").write_text(
+                f"[Interface]\nPrivateKey = {PEER1_PRIV}\nAddress = 10.8.0.2/32\n\n"
+                f"[Peer]\nPublicKey = {SERVER_PUB}\nPresharedKey = {PEER1_PSK}\nAllowedIPs = 0.0.0.0/0\nEndpoint = 203.0.113.10:51820\n",
+                encoding="utf-8",
+            )
+            os.chmod(ctx.clients_dir / "alice.conf", 0o600)
+            # Orphan file must still raise Exit 4 when peer isn't registered in wg0.conf!
+            (ctx.clients_dir / "orphan.conf").write_text(f"[Interface]\nPrivateKey = {PEER2_PRIV}\n", encoding="utf-8")
+            with self.assertRaises(ConflictError):
+                run_peer_show(ctx, "orphan")
+
+            masked = run_peer_show(ctx, "alice", reveal_secrets=False)
+            self.assertIn(f"PrivateKey = {REDACTED_VALUE}", masked)
+            self.assertIn(f"PresharedKey = {REDACTED_VALUE}", masked)
+            _assert_no_secrets(self, masked, PEER1_PRIV, PEER1_PSK)
+
+            # Unstored peer shows <NOT STORED ON SERVER> on default show, Exit 4 on reveal_secrets.
+            ctx2 = ExecutionContext.create(config_dir=root / "cfg", system=sys_adapter, stdout=io.StringIO(), stderr=io.StringIO())
+            meta = run_peer_show(ctx2, "bob", reveal_secrets=False)
+            self.assertIn(f"PrivateKey = {NOT_STORED_SECRET_VALUE}", meta)
+            self.assertIn(f"PresharedKey = {REDACTED_VALUE}", meta)
+            with self.assertRaises(ConflictError):
+                run_peer_show(ctx2, "bob", reveal_secrets=True)
+
+            # Two-step prepare_peer_show + render_peer_show(reveal_secrets=True).
+            ctx3 = ExecutionContext.create(config_dir=root / "cfg", system=sys_adapter, stdout=io.StringIO(), stderr=io.StringIO())
+            prep = prepare_peer_show(ctx3, "alice", reveal_secrets=False)
+            plain = render_peer_show(ctx3, prep, reveal_secrets=True)
+            self.assertIn(PEER1_PRIV, plain)
+
+    def test_peer_qr_format_stdin_pipe_no_argv_secrets_and_mode_boundaries(self) -> None:
+        self.assertEqual(resolve_qrencode_format(QrFormat.AUTO, stdout=EncodedStringIO("utf-8"), env={"TERM": "xterm-256color"}), "ansiutf8")
+        self.assertEqual(resolve_qrencode_format(QrFormat.AUTO, stdout=EncodedStringIO("ascii"), env={"TERM": "xterm-256color"}), "ASCII")
+        self.assertEqual(resolve_qrencode_format(QrFormat.AUTO, stdout=EncodedStringIO("utf-8"), env={"TERM": "dumb"}), "ASCII")
+        self.assertEqual(resolve_qrencode_format(QrFormat.UTF8, stdout=EncodedStringIO("ascii"), env={"TERM": "dumb"}), "ansiutf8")
+        self.assertEqual(resolve_qrencode_format(QrFormat.ASCII, stdout=EncodedStringIO("utf-8"), env={"TERM": "xterm"}), "ASCII")
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            runner = _standard_system_runner(qrencode_installed=True)
+            runner.set_response(["qrencode", "-t", "ansiutf8"], CommandResult(("qrencode", "-t", "ansiutf8"), 0, "FAKE_QR\n", ""))
+            sys_adapter = _make_system_adapter(root, runner, is_root=True)
+            stdout, stderr = EncodedStringIO("utf-8"), io.StringIO()
+            ctx = ExecutionContext.create(
+                config_dir=root / "cfg",
+                system=sys_adapter,
+                stdout=stdout,
+                stderr=stderr,
+                env={"TERM": "xterm-256color"},
+            )
+            _write_sample_server(
+                ctx,
+                endpoint="203.0.113.10",
+                ipv6_subnet=None,
+                peers=[PeerConfig(public_key=PEER1_PUB, name="alice", managed=True, allowed_ips=["10.8.0.2/32"])],
+            )
+            client_cfg_body = (
+                f"[Interface]\nPrivateKey = {PEER1_PRIV}\nAddress = 10.8.0.2/32\n\n"
+                f"[Peer]\nPublicKey = {SERVER_PUB}\nAllowedIPs = 0.0.0.0/0\nEndpoint = 203.0.113.10:51820\n"
+            )
+            (ctx.clients_dir / "alice.conf").write_text(client_cfg_body, encoding="utf-8")
+            os.chmod(ctx.clients_dir / "alice.conf", 0o600)
+
+            qr_res = run_peer_qr(ctx, PeerQrOptions(name="alice"))
+            self.assertEqual(qr_res.qrencode_type, "ansiutf8")
+            self.assertEqual(stdout.getvalue(), "FAKE_QR\n")
+            self.assertIn("[WARN] QR encodes client PrivateKey; clear terminal after scanning.", stderr.getvalue())
+
+            qr_calls = [c for c in runner.calls if c.args[0] == "qrencode"]
+            self.assertEqual(len(qr_calls), 1)
+            self.assertEqual(qr_calls[0].args, ("qrencode", "-t", "ansiutf8"))
+            self.assertEqual(qr_calls[0].input_text, client_cfg_body)
+            self.assertTrue(qr_calls[0].redact_input)
+            _assert_no_secrets(self, " ".join(qr_calls[0].args), PEER1_PRIV, SERVER_PRIV)
+
+            # Non-system --config-dir with missing qrencode forbids apt-get even with --auto-install-deps -> Exit 3.
+            runner_noqr = _standard_system_runner(qrencode_installed=False)
+            sys_noqr = _make_system_adapter(root, runner_noqr, is_root=True)
+            ctx_nonsys = ExecutionContext.create(config_dir=root / "cfg", system=sys_noqr, stdout=io.StringIO(), stderr=io.StringIO())
+            with self.assertRaises(WgEnvironmentError) as qr_env:
+                run_peer_qr(ctx_nonsys, PeerQrOptions(name="alice", auto_install_deps=True))
+            self.assertEqual(qr_env.exception.exit_code, ExitCode.ENV_ERROR)
+            self.assertFalse(any(c.args[0] == "apt-get" for c in runner_noqr.calls))
+
+            # --dry-run --auto-install-deps does NOT run apt-get and prints masked preview to stdout (Exit 0).
+            dry_out = io.StringIO()
+            ctx_dry = ExecutionContext.create(
+                config_dir=root / "cfg",
+                dry_run=True,
+                system=sys_noqr,
+                stdout=dry_out,
+                stderr=io.StringIO(),
+            )
+            dry_qr = run_peer_qr(ctx_dry, PeerQrOptions(name="alice", auto_install_deps=True))
+            self.assertTrue(dry_qr.dry_run)
+            self.assertIn("[DRY-RUN: requires qrencode]", dry_out.getvalue())
+            _assert_no_secrets(self, dry_out.getvalue(), PEER1_PRIV)
+
+            # System mode --auto-install-deps installs qrencode to stderr and prints QR only to stdout.
+            runner_sys_qr = _standard_system_runner(qrencode_installed=False)
+            runner_sys_qr.set_response(["apt-get", "install", "-y", "-qq", "qrencode"], CommandResult(("apt-get",), 0, "Installing qrencode...\n", ""))
+            runner_sys_qr.set_response(["qrencode", "-t", "ASCII"], CommandResult(("qrencode", "-t", "ASCII"), 0, "ASCII_QR\n", ""))
+            sys_qr_adapter = _make_system_adapter(root, runner_sys_qr, is_root=True)
+            sys_out, sys_err = EncodedStringIO("ascii"), io.StringIO()
+            ctx_sys_qr = ExecutionContext.create(
+                system=sys_qr_adapter,
+                stdout=sys_out,
+                stderr=sys_err,
+            )
+            _write_sample_server(
+                ctx_sys_qr,
+                endpoint="203.0.113.10",
+                ipv6_subnet=None,
+                peers=[PeerConfig(public_key=PEER1_PUB, name="alice", managed=True, allowed_ips=["10.8.0.2/32"])],
+            )
+            (ctx_sys_qr.clients_dir / "alice.conf").write_text(client_cfg_body, encoding="utf-8")
+            os.chmod(ctx_sys_qr.clients_dir / "alice.conf", 0o600)
+            run_peer_qr(ctx_sys_qr, PeerQrOptions(name="alice", auto_install_deps=True))
+            self.assertEqual(sys_out.getvalue(), "ASCII_QR\n")
+            self.assertIn("Installing qrencode...", sys_err.getvalue())
+
+
+class TestAdditionalEdgeCases(unittest.TestCase):
+    def test_init_missing_public_ip_without_endpoint_and_plan_formatting(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            runner = _standard_system_runner(public_ip="192.168.1.50")  # RFC1918 -> not public
+            sys_adapter = _make_system_adapter(root, runner, is_root=True)
+            ctx = ExecutionContext.create(system=sys_adapter, stdout=io.StringIO(), stderr=io.StringIO())
+            pre = preflight_init(ctx, InitOptions())
+            self.assertIsNone(pre.public_ip)
+            with self.assertRaises(ValidationError) as ep_ctx:
+                build_init_plan(ctx, InitOptions(), pre)
+            self.assertEqual(ep_ctx.exception.exit_code, ExitCode.USAGE_ERROR)
+
+            plan = build_init_plan(ctx, InitOptions(endpoint="vpn.example.com"), pre)
+            summary_only = format_execution_plan(plan.execution_plan, detailed=False)
+            detailed = format_execution_plan(plan.execution_plan, detailed=True)
+            _assert_pure_ascii(self, summary_only)
+            _assert_pure_ascii(self, detailed)
+            self.assertNotIn("Rendered Config Previews", summary_only)
+            self.assertIn("Rendered Config Previews", detailed)
+            self.assertIn(DRY_RUN_KEY_PLACEHOLDER, detailed)
+
+            buf = io.StringIO()
+            write_plan_summary(ctx, plan.execution_plan, stream=buf, detailed=False)
+            self.assertEqual(buf.getvalue(), summary_only)
+
+    def test_init_force_was_up_true_was_enabled_false_and_rollback_failed_preserves_archive_and_snapshot(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            runner = _standard_system_runner(iface_up=True, svc_enabled=False)
+            runner.queue_responses(
+                ["wg", "show", "wg0"],
+                [
+                    CommandResult(("wg", "show", "wg0"), 0, "interface: wg0\n", ""),  # preflight: up
+                    CommandResult(("wg", "show", "wg0"), 1, "", ""),  # step 6 undo check: down
+                    CommandResult(("wg", "show", "wg0"), 1, "", ""),  # step 2 restore_service_state check: down -> calls systemctl start
+                ],
+            )
+            runner.set_response(["ip", "link", "show", "wg0"], CommandResult(("ip", "link", "show", "wg0"), 1, "", ""))
+            sys_adapter = _make_system_adapter(root, runner, is_root=True)
+            old_server = ServerConfig(
+                interface_name="wg0",
+                addresses=["10.9.0.1/24"],
+                listen_port=51820,
+                private_key=SERVER_PRIV,
+                metadata=ServerMetadata(endpoint="93.184.216.34", client_dir=str(sys_adapter.paths.default_config_dir / "clients")),
+            )
+            ensure_secure_dir(sys_adapter.paths.default_config_dir, mode=0o700)
+            save_server_config_file(sys_adapter.paths.default_config_dir / "wg0.conf", old_server)
+
+            # Step 6 fails AND restoring service state also fails -> Exit 6 preserving archive + snapshot.
+            runner.set_response(["systemctl", "enable", "--now", "wg-quick@wg0"], CommandResult(("systemctl",), 1, "", "start fail"))
+            runner.set_response(["systemctl", "start", "wg-quick@wg0"], CommandResult(("systemctl",), 1, "", "restore start fail"))
+            stderr = io.StringIO()
+            ctx = ExecutionContext.create(system=sys_adapter, stderr=stderr, non_interactive=True)
+            with self.assertRaises(WgRollbackFailedError) as rb_ctx:
+                run_init(ctx, InitOptions(force=True))
+            self.assertEqual(rb_ctx.exception.exit_code, ExitCode.ROLLBACK_FAILED)
+            self.assertIsNotNone(rb_ctx.exception.snapshot_dir)
+            self.assertIsNotNone(rb_ctx.exception.archive_dir)
+            self.assertTrue(rb_ctx.exception.snapshot_dir.exists())  # type: ignore[union-attr]
+            self.assertTrue(rb_ctx.exception.archive_dir.exists())  # type: ignore[union-attr]
+            self.assertIn(str(rb_ctx.exception.snapshot_dir), stderr.getvalue())
+            self.assertIn(str(rb_ctx.exception.archive_dir), stderr.getvalue())
+
+    def test_peer_add_print_stdout_failure_and_peer_remove_verify_failure_rollback(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            runner = _standard_system_runner(iface_up=True)
+            sys_adapter = _make_system_adapter(root, runner, is_root=True)
+
+            class FailingStdout(io.StringIO):
+                def write(self, s: str) -> int:
+                    raise BrokenPipeError("stdout closed")
+
+            ctx = ExecutionContext.create(
+                system=sys_adapter,
+                stdout=FailingStdout(),
+                stderr=io.StringIO(),
+                non_interactive=True,
+            )
+            _write_sample_server(ctx, endpoint="93.184.216.34", ipv6_subnet=None)
+            before = read_secure_file(ctx.config_path)
+
+            with self.assertRaises(WgRollbackSucceededError):
+                run_peer_add(ctx, PeerAddOptions(name="alice", store_client_key=False, print_stdout=True))
+            self.assertEqual(read_secure_file(ctx.config_path), before)
+
+            # Now test peer remove rollback after wg syncconf when verify_peer_remove fails!
+            ctx_ok = ExecutionContext.create(
+                system=sys_adapter,
+                stdout=io.StringIO(),
+                stderr=io.StringIO(),
+                non_interactive=True,
+            )
+            run_peer_add(ctx_ok, PeerAddOptions(name="alice"))
+            with_alice = read_secure_file(ctx_ok.config_path)
+            self.assertTrue(ctx_ok.client_config_path("alice").exists())
+
+            # preflight wg show -> 0 (up), verify wg show -> 1 (fail) -> triggers rollback & syncconf re-sync!
+            runner.queue_responses(
+                ["wg", "show", "wg0"],
+                [
+                    CommandResult(("wg", "show", "wg0"), 0, "interface: wg0\n", ""),
+                    CommandResult(("wg", "show", "wg0"), 1, "", "verify failed"),
+                ],
+            )
+            syncconf_before = len([c for c in runner.calls if c.args[:2] == ("wg", "syncconf")])
+            with self.assertRaises(WgRollbackSucceededError):
+                run_peer_remove(ctx_ok, PeerRemoveOptions(name="alice", yes=True))
+            syncconf_after = len([c for c in runner.calls if c.args[:2] == ("wg", "syncconf")])
+            self.assertEqual(syncconf_after - syncconf_before, 2)  # forward remove + rollback restore!
+            self.assertEqual(read_secure_file(ctx_ok.config_path), with_alice)
+            self.assertTrue(ctx_ok.client_config_path("alice").exists())
+
+
+if __name__ == "__main__":
+    unittest.main()

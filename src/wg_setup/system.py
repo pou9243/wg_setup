@@ -414,6 +414,15 @@ class DryRunCommandRunner:
                 return True
         return False
 
+    def _can_delegate_with_input(self, args_tuple: tuple[str, ...]) -> bool:
+        """Allow delegating pure key derivation ``wg pubkey`` when default/explicit prefixes permit."""
+        if args_tuple != ("wg", "pubkey"):
+            return False
+        return (
+            self._readonly_prefixes is _DEFAULT_READONLY_PREFIXES
+            or ("wg", "pubkey") in self._readonly_prefixes
+        )
+
     def run(
         self,
         args: Sequence[str],
@@ -424,9 +433,12 @@ class DryRunCommandRunner:
         redact_input: bool = False,
         stream_to_stderr: TextIO | None = None,
     ) -> CommandResult:
-        """Delegate read-only commands without input, or record a dry-run simulation."""
+        """Delegate read-only probes (and pure ``wg pubkey``), or record a dry-run simulation."""
         args_tuple = _validate_command_args(args)
-        if self._read_delegate is not None and input_text is None and self._is_readonly_command(args_tuple):
+        if self._read_delegate is not None and (
+            (input_text is None and self._is_readonly_command(args_tuple))
+            or (input_text is not None and self._can_delegate_with_input(args_tuple))
+        ):
             return self._read_delegate.run(
                 args_tuple,
                 input_text=input_text,

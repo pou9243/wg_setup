@@ -4,23 +4,16 @@
 - **목표:** 리눅스 서버에 WireGuard VPN 서버를 쉽게 구축하고 피어(클라이언트)를 추가·삭제·QR 발급하는 재사용 CLI 도구.
 - **비목표 (당분간 구현 안 함):** 웹 UI 대시보드, Windows 서버 지원, 다중 VPN 허브-스포크 클러스터링.
 
-## 2. 현재 마일스톤 (M9: 6단계 실행 파이프라인 & Undo Stack 롤백 엔진) [확정 후 구현 중 수정 금지]
+## 2. 현재 마일스톤 (M10: 대화형 프롬프트 · 단독 메뉴 UX) [확정 후 구현 중 수정 금지]
 
-### M9: 6단계 실행 파이프라인 & Undo Stack 롤백 엔진 *(진행 예정)*
-- **목표:** `init`·`peer add/remove/list/show/qr` 유스케이스 오케스트레이션, LIFO Undo Stack, `SIGINT` 지연/복구, `init --force` 재초기화, `qrencode` 파이프 출력을 구현한다.
-- **대상 파일:** `src/wg_setup/service.py`, `tests/unit/test_service.py`
-- **선행 의존성:** M3 ~ M8
-- **핵심 구현 범위:** `ExecutionContext`(비시스템 `--config-dir` 암묵적 `--output-only` 판정 및 `--dry-run` 최우선 적용), `UndoStack` LIFO 역순 복구 및 `SIGINT` 지연/핸들러 복원(체크포인트 리포트, `Exit 5`/`6`/`130`), `init --force` Step 0~6 (`Undo_RestoreServiceState` 후 `Undo_RestoreFiles` 적재, 아카이브 `backups/<iface>-<ts>/` 항상 보존), `--auto-install-deps`(`Confirm` 후 `Execute` 초입, `stdin=DEVNULL`, `stderr` 리다이렉트, 비롤백), `init -> first peer` 독립 트랜잭션, `peer add` SSOT 승계/오버라이드/`<DRY_RUN_SERVER_PUBLIC_KEY>`, `qrencode` `stdin` 파이프 & `-t ansiutf8`/`-t ASCII` 선택
-- **완료 기준 (`pytest`):** `pytest tests/unit/test_service.py` 통과 (각 단계 실패 시 LIFO 롤백 Exit `5`/훅 실패 Exit `6`/SIGINT Exit `130`, `init --force` `was_up=False & was_systemd_enabled=True` 복원, 첫 피어 실패 시 `init` 보존, `qrencode` argv 키 미전달, `--dry-run` `wg` 미설치 Exit `0` 검증)
-
-### 예정 구현 마일스톤 로드맵 (M10 ~ M11)
-
-#### M10: 대화형 프롬프트 · 단독 메뉴 UX
+### M10: 대화형 프롬프트 · 단독 메뉴 UX *(진행 예정)*
 - **목표:** 순수 7-bit ASCII 영어 대화형 UI, `stdout`/`stderr` 엄격 분리, 단독 메뉴, `[y/d/N]` 확인 루프, `stdout` 비-TTY QR 재확인을 구현한다.
 - **대상 파일:** `src/wg_setup/prompts.py`, `tests/unit/test_prompts.py`
 - **선행 의존성:** M3, M9
 - **핵심 구현 범위:** `PromptIO`(주입형 `stdin`/`stderr`/TTY 판별), 4줄 7-bit ASCII Status Banner 및 단독 메뉴(`1~5, 0`, 비시스템 `--config-dir` 암묵적 `--output-only` 전파), `init` 프롬프트(`--output-only` 시 방화벽/SSH 프롬프트 생략), `peer add`/`remove`/`show`/`qr` 프롬프트 및 `qrencode` 미설치 대안 분기, `[y/d/N]` 루프, `stdout` 비-TTY QR 재확인 및 평문 시크릿 확인
 - **완료 기준 (`pytest`):** `pytest tests/unit/test_prompts.py` 통과 (모든 UI 출력 `stderr` 분리, 순수 7-bit ASCII 검사, `[d]` 상세 미리보기 키 마스킹 후 재프롬프트, 단독 메뉴 전파 및 분기 검증)
+
+### 예정 구현 마일스톤 로드맵 (M11)
 
 #### M11: CLI 파서 · 패키지 엔트리포인트 · 스트림/TTY 가드 · E2E 통합 테스트
 - **목표:** `argparse` 부모 파서 기반 CLI 진입점, `python3 -m wg_setup` 엔트리포인트, 비-TTY `stdin` 가드, 종료 코드 매핑 및 `--config-dir` + `MockRunner` E2E 통합 테스트 스위트를 완성한다.
@@ -30,6 +23,10 @@
 - **완료 기준 (`pytest`):** 전체 `pytest` 스위트(`tests/unit` + `tests/integration`) 100% 통과, `python3 -m wg_setup` 실행 검증, 생성 파일 `0700`/`0600` 권한 및 `stdout`/`stderr`/예외 메시지 내 평문 개인키 미유출, 호스트 미변경 검증 완료
 
 ## 3. 완료된 마일스톤
+
+### M9: 6단계 실행 파이프라인 & Undo Stack 롤백 엔진 *(완료)*
+- [x] `ExecutionContext`(비시스템 `--config-dir` 암묵적 `--output-only` 판정·안내, `--dry-run` 최우선), `UndoStack` LIFO 롤백 및 `SIGINT` 지연/복원(`Exit 5`/`6`/`130`, 7-bit ASCII 체크포인트 리포트), `init --force` Step 0~6(`Undo_RestoreServiceState` 후 `Undo_RestoreFiles` 적재, 아카이브 `backups/<iface>-<ts>/` 영구 보존), `--auto-install-deps`(`Execute` 초입·비롤백), `init -> first peer` 독립 트랜잭션, `peer add/remove/list/show/qr` 및 `qrencode` `stdin` 파이프 (`src/wg_setup/service.py`, `src/wg_setup/system.py` `DryRunCommandRunner` `wg pubkey` 위임 보강) 구현 및 `reviewer` 최종 승인
+- [x] `tests/unit/test_service.py` 22건 단위 테스트 작성 및 통과 (`MockRunner` + `TemporaryDirectory` 격리, 호스트 미변경)
 
 ### M8: 방화벽 백엔드 & SSH 최우선 안전장치 + NAT *(완료)*
 - [x] `ufw`/`nftables`/`iptables`(+`ip6tables`) 백엔드 탐지, 목표 방화벽 기준 NAT(`PostDown` `2>/dev/null || true`), 다중 SSH IPv4/IPv6 최우선 삽입(`ufw prepend`, `nft insert rule`, `iptables -I INPUT 1`), 스냅샷 기반 원자적 롤백(`NONE -> NFTABLES` 선행 `disable --now` 순서 포함) (`src/wg_setup/firewall.py`, `src/wg_setup/system.py` readonly 가드 보강) 구현 및 `reviewer` 최종 승인
