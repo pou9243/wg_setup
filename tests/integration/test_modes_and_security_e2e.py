@@ -1,0 +1,516 @@
+"""End-to-end integration tests for mode combinations, rollback/SIGINT, deps, and security."""
+
+from __future__ import annotations
+
+import os
+from pathlib import Path
+import sys
+import tempfile
+import unittest
+
+_REPO_ROOT = Path(__file__).resolve().parents[2]
+if str(_REPO_ROOT) not in sys.path:
+    sys.path.insert(0, str(_REPO_ROOT))
+
+from tests.conftest import (  # noqa: E402
+    EncodedStringIO,
+    PEER1_PRIV,
+    PEER1_PSK,
+    SERVER_PRIV,
+    assert_file_mode,
+    assert_no_secrets_leaked,
+    assert_pure_ascii_7bit,
+    assert_tree_permissions,
+    make_standard_runner,
+    make_system_adapter,
+    write_sample_server,
+)
+from wg_setup.cli import main  # noqa: E402
+from wg_setup.config import load_server_config_file  # noqa: E402
+from wg_setup.crypto import ensure_secure_dir, read_secure_file  # noqa: E402
+from wg_setup.models import (  # noqa: E402
+    DRY_RUN_KEY_PLACEHOLDER,
+    DRY_RUN_SERVER_PUBLIC_KEY_PLACEHOLDER,
+    ExitCode,
+)
+from wg_setup.service import ExecutionContext  # noqa: E402
+from wg_setup.system import CommandResult  # noqa: E402
+
+
+class TestModesAndSecurityE2E(unittest.TestCase):
+    def test_dry_run_precedence_and_no_files_or_mutations_e2e(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            runner = make_standard_runner(
+                wg_installed=False,
+                qrencode_installed=False,
+                public_ip="93.184.216.77",
+            )
+            sys_adapter = make_system_adapter(
+                root,
+                runner,
+                is_root=False,
+                tun_available=False,
+                os_id="fedora",
+                os_version="40",
+            )
+
+            # 1) System mode --dry-run does not hard-fail on non-root/unsupported OS/no TUN/no wg
+            out_sys, err_sys = EncodedStringIO(), EncodedStringIO()
+            code_sys = main(
+                ["init", "--non-interactive", "--dry-run"],
+                system=sys_adapter,
+                stdin=EncodedStringIO("", is_tty=False),
+                stdout=out_sys,
+                stderr=err_sys,
+            )
+            self.assertEqual(code_sys, 0, err_sys.getvalue())
+            self.assertIn("[DRY-RUN: requires root privileges (sudo)]", out_sys.getvalue())
+            self.assertIn("[DRY-RUN: requires supported OS", out_sys.getvalue())
+            self.assertIn("[DRY-RUN: requires /dev/net/tun device]", out_sys.getvalue())
+            self.assertIn("[DRY-RUN: requires wireguard-tools (wg, wg-quick)]", out_sys.getvalue())
+            self.assertIn(DRY_RUN_KEY_PLACEHOLDER, out_sys.getvalue())
+            self.assertFalse(sys_adapter.paths.default_config_dir.exists())
+            assert_pure_ascii_7bit(out_sys.getvalue())
+
+            # 2) --dry-run overrides implicit & explicit --output-only (missing wg/qrencode still Exit 0!)
+            custom_dir = root / "dry-custom"
+            out_ov, err_ov = EncodedStringIO(), EncodedStringIO()
+            code_ov = main(
+                [
+                    "init",
+                    "--non-interactive",
+                    "--dry-run",
+                    "--output-only",
+                    "--config-dir",
+                    str(custom_dir),
+                    "--endpoint",
+                    "203.0.113.77",
+                ],
+                system=sys_adapter,
+                stdin=EncodedStringIO("", is_tty=False),
+                stdout=out_ov,
+                stderr=err_ov,
+            )
+            self.assertEqual(code_ov, 0, err_ov.getvalue())
+            self.assertFalse(custom_dir.exists())
+            self.assertNotIn("enabling --output-only mode", err_ov.getvalue())
+
+            # 3) peer add --dry-run when wg & qrencode missing uses placeholders
+            ctx = ExecutionContext.create(config_dir=custom_dir, system=sys_adapter)
+            write_sample_server(ctx, with_peer=False)
+            out_pa, err_pa = EncodedStringIO(), EncodedStringIO()
+            code_pa = main(
+                ["peer", "add", "alice", "--non-interactive", "--dry-run", "--qr", "--config-dir", str(custom_dir)],
+                system=sys_adapter,
+                stdin=EncodedStringIO("", is_tty=False),
+                stdout=out_pa,
+                stderr=err_pa,
+            )
+            self.assertEqual(code_pa, 0, err_pa.getvalue())
+            self.assertIn(DRY_RUN_SERVER_PUBLIC_KEY_PLACEHOLDER, out_pa.getvalue())
+            self.assertIn(DRY_RUN_KEY_PLACEHOLDER, out_pa.getvalue())
+            self.assertIn("[DRY-RUN: requires wireguard-tools (wg)]", out_pa.getvalue())
+            self.assertIn("[DRY-RUN: requires qrencode]", out_pa.getvalue())
+            self.assertFalse((custom_dir / "clients" / "alice.conf").exists())
+            assert_no_secrets_leaked(out_pa.getvalue() + err_pa.getvalue(), SERVER_PRIV)
+
+    def test_non_system_config_dir_implicit_output_only_and_menu_propagation_e2e(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            runner = make_standard_runner(wg_installed=True, qrencode_installed=True)
+            sys_adapter = make_system_adapter(
+                root,
+                runner,
+                is_root=False,
+                tun_available=False,
+                os_id="alpine",
+                os_version="3.19",
+            )
+            custom_dir = root / "portable-wg"
+
+            # 1) init in non-system --config-dir skips root/OS/TUN/sysctl/firewall/systemd
+            out_i, err_i = EncodedStringIO(), EncodedStringIO()
+            self.assertEqual(
+                main(
+                    ["init", "--non-interactive", "--config-dir", str(custom_dir), "--endpoint", "vpn.example.org"],
+                    system=sys_adapter,
+                    stdin=EncodedStringIO("", is_tty=False),
+                    stdout=out_i,
+                    stderr=err_i,
+                ),
+                0,
+                err_i.getvalue(),
+            )
+            self.assertIn("enabling --output-only mode", err_i.getvalue())
+            assert_tree_permissions(custom_dir)
+            self.assertFalse(sys_adapter.paths.sysctl_conf_path.exists())
+            mutating = [
+                c.args for c in runner.calls if c.args[0] in ("systemctl", "ufw", "nft", "iptables", "apt-get")
+            ]
+            self.assertEqual(mutating, [])
+
+            # 2) peer add in non-system --config-dir skips wg syncconf with warning
+            out_a, err_a = EncodedStringIO(), EncodedStringIO()
+            self.assertEqual(
+                main(
+                    ["peer", "add", "alice", "--non-interactive", "--config-dir", str(custom_dir)],
+                    system=sys_adapter,
+                    stdin=EncodedStringIO("", is_tty=False),
+                    stdout=out_a,
+                    stderr=err_a,
+                ),
+                0,
+            )
+            self.assertIn("not synchronized (--output-only mode)", err_a.getvalue())
+            self.assertFalse(any(c.args[:2] == ("wg", "syncconf") for c in runner.calls))
+
+            # 3) Missing qrencode in non-system --config-dir forbids apt-get even with --auto-install-deps (Exit 3)
+            runner_noqr = make_standard_runner(wg_installed=True, qrencode_installed=False)
+            sys_noqr = make_system_adapter(root, runner_noqr, is_root=True)
+            out_q, err_q = EncodedStringIO(), EncodedStringIO()
+            self.assertEqual(
+                main(
+                    ["peer", "qr", "alice", "--non-interactive", "--auto-install-deps", "--config-dir", str(custom_dir)],
+                    system=sys_noqr,
+                    stdin=EncodedStringIO("", is_tty=False),
+                    stdout=out_q,
+                    stderr=err_q,
+                ),
+                int(ExitCode.ENV_ERROR),
+            )
+            self.assertFalse(any(c.args[0] == "apt-get" for c in runner_noqr.calls))
+
+            # 4) peer remove succeeds in --output-only even without wg installed
+            runner_nowg = make_standard_runner(wg_installed=False, qrencode_installed=False)
+            sys_nowg = make_system_adapter(root, runner_nowg, is_root=False)
+            self.assertEqual(
+                main(
+                    ["peer", "remove", "alice", "--non-interactive", "--yes", "--config-dir", str(custom_dir)],
+                    system=sys_nowg,
+                    stdin=EncodedStringIO("", is_tty=False),
+                    stdout=EncodedStringIO(),
+                    stderr=EncodedStringIO(),
+                ),
+                0,
+            )
+            self.assertFalse((custom_dir / "clients" / "alice.conf").exists())
+
+            # 5) Standalone menu with non-system --config-dir propagates implicit --output-only through init & first peer
+            menu_dir = root / "menu-portable"
+            scripted = "\n".join(
+                [
+                    "y",           # start init
+                    "10.20.30.40", # endpoint (not auto-detected in output-only)
+                    "",            # port
+                    "",            # subnet
+                    "n",           # IPv6
+                    "1",           # full tunnel
+                    "",            # DNS
+                    "y",           # security preset
+                    "y",           # apply init (firewall prompt skipped in output-only!)
+                    "y",           # add first peer
+                    "firstpeer",   # peer name
+                    "y",           # default policy
+                    "2",           # save 0600 only
+                    "y",           # confirm peer
+                    "0",           # exit menu
+                ]
+            ) + "\n"
+            out_m, err_m = EncodedStringIO(is_tty=True), EncodedStringIO(is_tty=True)
+            self.assertEqual(
+                main(
+                    ["--config-dir", str(menu_dir)],
+                    system=sys_adapter,
+                    stdin=EncodedStringIO(scripted, is_tty=True),
+                    stdout=out_m,
+                    stderr=err_m,
+                ),
+                0,
+                err_m.getvalue(),
+            )
+            self.assertTrue((menu_dir / "clients" / "firstpeer.conf").exists())
+            assert_tree_permissions(menu_dir)
+            self.assertNotIn("Firewall setup:", err_m.getvalue())
+
+    def test_auto_install_deps_system_mode_and_stream_isolation_e2e(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            runner = make_standard_runner(wg_installed=True, qrencode_installed=False)
+
+            def handle_apt_install(args: tuple[str, ...], **_kw: object) -> CommandResult:
+                if "qrencode" in args:
+                    runner.which_map["qrencode"] = "/usr/bin/qrencode"
+                return CommandResult(args, 0, "Setting up qrencode ...\n", "")
+
+            runner.set_response(["apt-get", "install", "-y", "-qq", "qrencode"], handle_apt_install)
+            sys_adapter = make_system_adapter(root, runner, is_root=True)
+            ctx = ExecutionContext.create(system=sys_adapter)
+            write_sample_server(ctx, with_peer=True)
+
+            out_qr, err_qr = EncodedStringIO(), EncodedStringIO()
+            code = main(
+                ["peer", "qr", "alice", "--non-interactive", "--auto-install-deps", "--qr-format", "ascii"],
+                system=sys_adapter,
+                stdin=EncodedStringIO("", is_tty=False),
+                stdout=out_qr,
+                stderr=err_qr,
+            )
+            self.assertEqual(code, 0, err_qr.getvalue())
+            self.assertEqual(out_qr.getvalue().strip(), "### QR-ASCII ###")
+            self.assertIn("Setting up qrencode", err_qr.getvalue())
+            apt_calls = [c for c in runner.calls if c.args and c.args[0] == "apt-get"]
+            self.assertEqual(len(apt_calls), 2)
+            self.assertEqual(apt_calls[0].env.get("DEBIAN_FRONTEND"), "noninteractive")
+            self.assertEqual(apt_calls[1].env.get("LC_ALL"), "C")
+            self.assertIs(apt_calls[1].stream_to_stderr, err_qr)
+
+            # Non-root or apt-get failure returns Exit 3
+            runner_fail = make_standard_runner(wg_installed=True, qrencode_installed=False)
+            runner_fail.set_response(
+                ["apt-get", "update", "-qq"],
+                CommandResult(("apt-get", "update", "-qq"), 100, "", "E: Unable to fetch"),
+            )
+            sys_nonroot = make_system_adapter(root, runner_fail, is_root=False)
+            self.assertEqual(
+                main(
+                    ["peer", "qr", "alice", "--non-interactive", "--auto-install-deps"],
+                    system=sys_nonroot,
+                    stdin=EncodedStringIO("", is_tty=False),
+                    stdout=EncodedStringIO(),
+                    stderr=EncodedStringIO(),
+                ),
+                int(ExitCode.ENV_ERROR),
+            )
+            sys_root_fail = make_system_adapter(root, runner_fail, is_root=True)
+            self.assertEqual(
+                main(
+                    ["peer", "qr", "alice", "--non-interactive", "--auto-install-deps"],
+                    system=sys_root_fail,
+                    stdin=EncodedStringIO("", is_tty=False),
+                    stdout=EncodedStringIO(),
+                    stderr=EncodedStringIO(),
+                ),
+                int(ExitCode.ENV_ERROR),
+            )
+
+    def test_rollback_exit5_exit6_sigint_and_init_force_archive_e2e(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+
+            # 1) init failure -> Exit 5 rollback removes created files & temp snapshots
+            runner1 = make_standard_runner()
+            runner1.set_response(
+                ["systemctl", "enable", "--now", "wg-quick@wg0"],
+                CommandResult(("systemctl", "enable", "--now", "wg-quick@wg0"), 1, "", "systemd boom"),
+            )
+            sys1 = make_system_adapter(root / "rb1", runner1, is_root=True)
+            out1, err1 = EncodedStringIO(), EncodedStringIO()
+            self.assertEqual(
+                main(
+                    ["init", "--non-interactive", "--endpoint", "203.0.113.10"],
+                    system=sys1,
+                    stdin=EncodedStringIO("", is_tty=False),
+                    stdout=out1,
+                    stderr=err1,
+                ),
+                int(ExitCode.ROLLBACK_OK),
+            )
+            self.assertIn("[ROLLED BACK]", err1.getvalue())
+            self.assertFalse(sys1.paths.default_config_dir.exists())
+            self.assertFalse(sys1.paths.sysctl_conf_path.exists())
+
+            # 2) init --force failure preserves backups/ archive AND restores prior config -> Exit 5
+            runner2 = make_standard_runner()
+            sys2 = make_system_adapter(root / "rb2", runner2, is_root=True)
+            ctx2 = ExecutionContext.create(system=sys2)
+            write_sample_server(ctx2, endpoint="198.51.100.1", with_peer=True)
+            orig_conf = read_secure_file(ctx2.config_path)
+            orig_alice = read_secure_file(ctx2.client_config_path("alice"))
+            runner2.set_response(
+                ["systemctl", "enable", "--now", "wg-quick@wg0"],
+                CommandResult(("systemctl", "enable", "--now", "wg-quick@wg0"), 1, "", "start failed"),
+            )
+            out2, err2 = EncodedStringIO(), EncodedStringIO()
+            self.assertEqual(
+                main(
+                    ["init", "--non-interactive", "--force", "--endpoint", "203.0.113.20"],
+                    system=sys2,
+                    stdin=EncodedStringIO("", is_tty=False),
+                    stdout=out2,
+                    stderr=err2,
+                ),
+                int(ExitCode.ROLLBACK_OK),
+            )
+            self.assertEqual(read_secure_file(ctx2.config_path), orig_conf)
+            self.assertEqual(read_secure_file(ctx2.client_config_path("alice")), orig_alice)
+            archives = list(ctx2.backups_dir.glob("wg0-*"))
+            self.assertEqual(len(archives), 1)
+            assert_tree_permissions(ctx2.config_dir)
+            self.assertEqual(list(ctx2.config_dir.glob(".wg-setup-tx-*")), [])
+
+            # 3) peer add --output --force --qr failure on qrencode restores external file -> Exit 5
+            runner3 = make_standard_runner(iface_up=True)
+            runner3.set_response(
+                ["qrencode", "-t", "ASCII"],
+                CommandResult(("qrencode", "-t", "ASCII"), 1, "", "qr failed"),
+            )
+            sys3 = make_system_adapter(root / "rb3", runner3, is_root=True)
+            ctx3 = ExecutionContext.create(system=sys3)
+            write_sample_server(ctx3, with_peer=False)
+            ext_dir = ensure_secure_dir(root / "rb3-ext", mode=0o700)
+            ext_file = ext_dir / "bob.conf"
+            ext_file.write_text("PREVIOUS_EXT\n", encoding="utf-8")
+            os.chmod(ext_file, 0o600)
+            out3, err3 = EncodedStringIO(), EncodedStringIO()
+            self.assertEqual(
+                main(
+                    [
+                        "peer",
+                        "add",
+                        "bob",
+                        "--non-interactive",
+                        "--output",
+                        str(ext_file),
+                        "--force",
+                        "--qr",
+                        "--qr-format",
+                        "ascii",
+                    ],
+                    system=sys3,
+                    stdin=EncodedStringIO("", is_tty=False),
+                    stdout=out3,
+                    stderr=err3,
+                ),
+                int(ExitCode.ROLLBACK_OK),
+            )
+            self.assertEqual(ext_file.read_text(encoding="utf-8"), "PREVIOUS_EXT\n")
+            assert_file_mode(ext_file, 0o600)
+            self.assertFalse((ctx3.clients_dir / "bob.conf").exists())
+            srv3 = load_server_config_file(ctx3.config_path, interface_name="wg0")
+            self.assertEqual(srv3.peers, [])
+
+            # 4) SIGINT clean rollback -> Exit 130; SIGINT + rollback failure -> Exit 6 priority
+            runner4 = make_standard_runner()
+            runner4.set_response(["systemctl", "enable", "--now", "wg-quick@wg0"], KeyboardInterrupt())
+            sys4 = make_system_adapter(root / "rb4", runner4, is_root=True)
+            out4, err4 = EncodedStringIO(), EncodedStringIO()
+            self.assertEqual(
+                main(
+                    ["init", "--non-interactive", "--endpoint", "203.0.113.10"],
+                    system=sys4,
+                    stdin=EncodedStringIO("", is_tty=False),
+                    stdout=out4,
+                    stderr=err4,
+                ),
+                int(ExitCode.SIGINT),
+            )
+            self.assertIn("[ROLLED BACK]", err4.getvalue())
+
+            runner5 = make_standard_runner()
+            runner5.set_response(["systemctl", "enable", "--now", "wg-quick@wg0"], KeyboardInterrupt())
+            runner5.set_response(["sysctl", "--system"], RuntimeError("rollback sysctl boom"))
+            sys5 = make_system_adapter(root / "rb5", runner5, is_root=True)
+            out5, err5 = EncodedStringIO(), EncodedStringIO()
+            self.assertEqual(
+                main(
+                    ["init", "--non-interactive", "--endpoint", "203.0.113.10"],
+                    system=sys5,
+                    stdin=EncodedStringIO("", is_tty=False),
+                    stdout=out5,
+                    stderr=err5,
+                ),
+                int(ExitCode.ROLLBACK_FAILED),
+            )
+            self.assertIn("[ROLLBACK FAILED]", err5.getvalue())
+            self.assertIn("Preserved transaction snapshot", err5.getvalue())
+
+    def test_lc_all_c_term_dumb_non_root_and_unsafe_output_security_e2e(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            runner = make_standard_runner(qrencode_installed=True)
+
+            # Non-root system mode blocked -> Exit 3, no /etc/wireguard created
+            sys_nonroot = make_system_adapter(root / "nonroot", runner, is_root=False)
+            out_nr, err_nr = EncodedStringIO(), EncodedStringIO()
+            self.assertEqual(
+                main(
+                    ["init", "--non-interactive", "--endpoint", "203.0.113.10"],
+                    system=sys_nonroot,
+                    stdin=EncodedStringIO("", is_tty=False),
+                    stdout=out_nr,
+                    stderr=err_nr,
+                ),
+                int(ExitCode.ENV_ERROR),
+            )
+            self.assertFalse(sys_nonroot.paths.default_config_dir.exists())
+
+            # LC_ALL=C + TERM=dumb auto QR format selects -t ASCII and pure 7-bit ASCII output
+            sys_root = make_system_adapter(root / "ascii", runner, is_root=True)
+            ctx = ExecutionContext.create(system=sys_root)
+            write_sample_server(ctx, with_peer=True)
+            out_ascii = EncodedStringIO(encoding="ascii", is_tty=True)
+            err_ascii = EncodedStringIO(encoding="ascii", is_tty=True)
+            code_qr = main(
+                ["peer", "qr", "alice", "--non-interactive", "--qr-format", "auto"],
+                system=sys_root,
+                stdin=EncodedStringIO("", is_tty=False),
+                stdout=out_ascii,
+                stderr=err_ascii,
+                env={"LC_ALL": "C", "TERM": "dumb"},
+            )
+            self.assertEqual(code_qr, 0, err_ascii.getvalue())
+            qr_call = next(c for c in runner.calls if c.args and c.args[0] == "qrencode")
+            self.assertEqual(qr_call.args, ("qrencode", "-t", "ASCII"))
+            assert_pure_ascii_7bit(out_ascii.getvalue())
+            assert_pure_ascii_7bit(err_ascii.getvalue())
+            assert_no_secrets_leaked(
+                out_ascii.getvalue() + err_ascii.getvalue(),
+                SERVER_PRIV,
+                PEER1_PRIV,
+                PEER1_PSK,
+            )
+
+            # Unsafe --output targets: symlink -> Exit 2; inside config_dir -> Exit 4
+            ext_dir = ensure_secure_dir(root / "unsafe-ext", mode=0o700)
+            symlink_target = ext_dir / "link.conf"
+            os.symlink(ext_dir / "real.conf", symlink_target)
+            self.assertEqual(
+                main(
+                    [
+                        "peer",
+                        "add",
+                        "bob",
+                        "--non-interactive",
+                        "--output",
+                        str(symlink_target),
+                        "--force",
+                    ],
+                    system=sys_root,
+                    stdin=EncodedStringIO("", is_tty=False),
+                    stdout=EncodedStringIO(),
+                    stderr=EncodedStringIO(),
+                ),
+                int(ExitCode.USAGE_ERROR),
+            )
+            self.assertEqual(
+                main(
+                    [
+                        "peer",
+                        "add",
+                        "bob",
+                        "--non-interactive",
+                        "--output",
+                        str(ctx.clients_dir / "bob.conf"),
+                    ],
+                    system=sys_root,
+                    stdin=EncodedStringIO("", is_tty=False),
+                    stdout=EncodedStringIO(),
+                    stderr=EncodedStringIO(),
+                ),
+                int(ExitCode.CONFLICT_ERROR),
+            )
+
+
+if __name__ == "__main__":
+    unittest.main()

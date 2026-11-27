@@ -4,16 +4,14 @@
 - **목표:** 리눅스 서버에 WireGuard VPN 서버를 쉽게 구축하고 피어(클라이언트)를 추가·삭제·QR 발급하는 재사용 CLI 도구.
 - **비목표 (당분간 구현 안 함):** 웹 UI 대시보드, Windows 서버 지원, 다중 VPN 허브-스포크 클러스터링.
 
-## 2. 현재 마일스톤 (M11: CLI 파서 · 패키지 엔트리포인트 · 스트림/TTY 가드 · E2E 통합 테스트) [확정 후 구현 중 수정 금지]
-
-### M11: CLI 파서 · 패키지 엔트리포인트 · 스트림/TTY 가드 · E2E 통합 테스트 *(진행 예정)*
-- **목표:** `argparse` 부모 파서 기반 CLI 진입점, `python3 -m wg_setup` 엔트리포인트, 비-TTY `stdin` 가드, 종료 코드 매핑 및 `--config-dir` + `MockRunner` E2E 통합 테스트 스위트를 완성한다.
-- **대상 파일:** `src/wg_setup/__main__.py`, `src/wg_setup/cli.py`, `tests/conftest.py`, `tests/unit/test_cli.py`, `tests/integration/test_init_and_peers_e2e.py`, `tests/integration/test_modes_and_security_e2e.py`
-- **선행 의존성:** M3 ~ M10
-- **핵심 구현 범위:** `src/wg_setup/__main__.py`(`wg_setup.cli:main` 호출), `argument_default=argparse.SUPPRESS` 부모 파서(전역 플래그 서브커맨드 앞/뒤 공용), 상호 배타 그룹, 비-TTY `stdin` 보호 및 읽기 전용 예외, 예외→`ExitCode` 매핑(`main()`), 전체 라이프사이클(`init` → `peer add` → `list` → `show` → `qr` → `remove` → `init --force`) 및 모드 조합(`--non-interactive`, `--dry-run`, `--output-only`, 비시스템 `--config-dir`) E2E 검증
-- **완료 기준 (`pytest`):** 전체 `pytest` 스위트(`tests/unit` + `tests/integration`) 100% 통과, `python3 -m wg_setup` 실행 검증, 생성 파일 `0700`/`0600` 권한 및 `stdout`/`stderr`/예외 메시지 내 평문 개인키 미유출, 호스트 미변경 검증 완료
+## 2. 현재 마일스톤 (M1 ~ M11 전체 완료) [확정 후 구현 중 수정 금지]
+- 계획된 초기 구현 마일스톤(M1 ~ M11)이 모두 완료되었으며, 후속 확장 아이디어는 §7 백로그를 참고한다.
 
 ## 3. 완료된 마일스톤
+
+### M11: CLI 파서 · 패키지 엔트리포인트 · 스트림/TTY 가드 · E2E 통합 테스트 *(완료)*
+- [x] `src/wg_setup/__main__.py`(`python3 -m wg_setup` 엔트리포인트) 및 `src/wg_setup/cli.py`(`argument_default=argparse.SUPPRESS` 공통 부모 파서, 상호 배타 그룹, 조기 CLI 입력 검증, 비-TTY `stdin`/`stdout` QR 가드, `ExitCode` `0/1/2/3/4/5/6/130` 완결 매핑, 순수 7-bit ASCII 및 시크릿 마스킹) 구현 및 `reviewer` 최종 승인
+- [x] `tests/conftest.py`, `tests/unit/test_cli.py`(12건), `tests/integration/test_init_and_peers_e2e.py`(4건), `tests/integration/test_modes_and_security_e2e.py`(5건) 작성 및 전체 테스트 스위트(단위 175건 + 통합 9건 = 총 184건, `python3 -m wg_setup` 실행 포함) 100% 통과 (`MockRunner` + `TemporaryDirectory` 격리, `0700`/`0600` 권한 및 평문 키 미유출, 호스트 미변경 검증 완료)
 
 ### M10: 대화형 프롬프트 · 단독 메뉴 UX *(완료)*
 - [x] `PromptIO`(주입형 `stdin`/`stdout`/`stderr`, TTY 판별, `stderr` 전용 순수 7-bit ASCII 출력 및 시크릿 마스킹), 4줄 7-bit ASCII Status Banner 및 단독 메뉴(`1~5, 0`, 비시스템 `--config-dir` 암묵적 `--output-only` 전파), `init` 5개 질문 + 보안 프리셋 접기/전개(`--output-only` 방화벽/SSH 생략), `peer add/remove/show/qr` 프롬프트 및 `qrencode` 미설치 시스템 전용/대안 분기, `[y/d/N]` 루프(`d` 키 마스킹 상세 미리보기), `stdout` 비-TTY QR 재확인 및 평문 시크릿 확인 (`src/wg_setup/prompts.py`) 구현 및 `reviewer` 최종 승인
