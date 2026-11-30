@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import os
 from pathlib import Path
+import subprocess
 import sys
 import tempfile
 import unittest
@@ -32,6 +33,8 @@ from wg_setup.models import (  # noqa: E402
     DRY_RUN_KEY_PLACEHOLDER,
     DRY_RUN_SERVER_PUBLIC_KEY_PLACEHOLDER,
     ExitCode,
+    ValidationError,
+    WgEnvironmentError,
 )
 from wg_setup.service import ExecutionContext  # noqa: E402
 from wg_setup.system import CommandResult  # noqa: E402
@@ -510,6 +513,191 @@ class TestModesAndSecurityE2E(unittest.TestCase):
                 ),
                 int(ExitCode.CONFLICT_ERROR),
             )
+
+    def test_m12_p2_34_route_conflict_undetected_ssh_none_to_nftables_rollback_and_mock_runner(
+        self,
+    ) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+
+            # 1) MockRunner control-char guard, unstubbed which_map=None -> WgEnvironmentError,
+            #    and public_ip=None stubbing ("ip", "-6", "-o", "addr", "show").
+            runner_strict = make_standard_runner(public_ip=None, has_nft=False)
+            with self.assertRaises(ValidationError):
+                runner_strict.run(["echo", "bad\narg"])
+            with self.assertRaises(WgEnvironmentError):
+                runner_strict.run(["nft", "-c", "-f", "/tmp/fake"])
+            v6_probe = runner_strict.run(["ip", "-6", "-o", "addr", "show", "dev", "eth0"], check=False)
+            self.assertEqual(v6_probe.stdout, "")
+
+            # 2) Host route conflict -> Exit 4 via cli.main
+            runner_route = make_standard_runner()
+            runner_route.set_response(
+                ["ip", "-4", "route", "show"],
+                CommandResult(("ip", "-4", "route", "show"), 0, "10.8.0.0/24 dev eth1\n", ""),
+            )
+            sys_route = make_system_adapter(root / "route-host", runner_route, is_root=True)
+            err_route = EncodedStringIO()
+            rc_route = main(
+                ["init", "--non-interactive", "--endpoint", "203.0.113.10"],
+                system=sys_route,
+                stdin=EncodedStringIO("", is_tty=False),
+                stdout=EncodedStringIO(),
+                stderr=err_route,
+            )
+            self.assertEqual(rc_route, int(ExitCode.CONFLICT_ERROR))
+            self.assertIn("conflicts with existing host route", err_route.getvalue())
+            self.assertFalse(sys_route.paths.default_config_dir.exists())
+
+            # 3) --enable-firewall with undetected/empty SSH -> Exit 4 via cli.main
+            runner_nossh = make_standard_runner(has_nft=True, ssh_ports=())
+            sys_nossh = make_system_adapter(root / "nossh-host", runner_nossh, is_root=True, ssh_ports=())
+            sys_nossh.paths.sshd_config.unlink()
+            err_nossh = EncodedStringIO()
+            rc_nossh = main(
+                ["init", "--non-interactive", "--endpoint", "203.0.113.11", "--enable-firewall"],
+                system=sys_nossh,
+                stdin=EncodedStringIO("", is_tty=False),
+                stdout=EncodedStringIO(),
+                stderr=err_nossh,
+                env={},
+            )
+            self.assertEqual(rc_nossh, int(ExitCode.CONFLICT_ERROR))
+            self.assertIn("SSH", err_nossh.getvalue())
+            self.assertFalse(sys_nossh.paths.nftables_conf.exists())
+
+            # 4) NONE -> NFTABLES rollback (disable --now nftables BEFORE restoring /etc/nftables.conf & nft -f -)
+            runner_nft_rb = make_standard_runner(
+                has_ufw=False,
+                has_nft=True,
+                has_iptables=False,
+                has_ip6tables=False,
+                ssh_ports=(22,),
+            )
+            runner_nft_rb.set_response(
+                ["systemctl", "enable", "--now", "wg-quick@wg0"],
+                CommandResult(("systemctl", "enable", "--now", "wg-quick@wg0"), 1, "", "wg start fail"),
+            )
+            sys_nft_rb = make_system_adapter(root / "nft-rb", runner_nft_rb, is_root=True, ssh_ports=(22,))
+            err_nft_rb = EncodedStringIO()
+            rc_nft_rb = main(
+                ["init", "--non-interactive", "--endpoint", "203.0.113.12", "--enable-firewall"],
+                system=sys_nft_rb,
+                stdin=EncodedStringIO("", is_tty=False),
+                stdout=EncodedStringIO(),
+                stderr=err_nft_rb,
+            )
+            self.assertEqual(rc_nft_rb, int(ExitCode.ROLLBACK_OK), err_nft_rb.getvalue())
+            self.assertFalse(sys_nft_rb.paths.nftables_conf.exists())
+            call_args = [c.args for c in runner_nft_rb.calls]
+            disable_idx = call_args.index(("systemctl", "disable", "--now", "nftables"))
+            restore_idx = call_args.index(("nft", "-f", "-"))
+            self.assertLess(disable_idx, restore_idx)
+
+    def test_m12_p2_34_init_force_was_up_rollback_exit6_archive_and_subprocess_peer_remove_e2e(
+        self,
+    ) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+
+            # 1) init --force failure rollback with was_up=True, svc_enabled=False -> Exit 5
+            runner_up = make_standard_runner(iface_up=True, svc_enabled=False)
+            sys_up = make_system_adapter(root / "force-up", runner_up, is_root=True)
+            ctx_up = ExecutionContext.create(system=sys_up)
+            write_sample_server(ctx_up, endpoint="198.51.100.1", with_peer=True)
+            orig_conf = read_secure_file(ctx_up.config_path)
+            orig_alice = read_secure_file(ctx_up.client_config_path("alice"))
+            runner_up.set_response(
+                ["systemctl", "enable", "--now", "wg-quick@wg0"],
+                CommandResult(("systemctl", "enable", "--now", "wg-quick@wg0"), 1, "", "start boom"),
+            )
+            err_up = EncodedStringIO()
+            rc_up = main(
+                ["init", "--non-interactive", "--force", "--endpoint", "203.0.113.20"],
+                system=sys_up,
+                stdin=EncodedStringIO("", is_tty=False),
+                stdout=EncodedStringIO(),
+                stderr=err_up,
+            )
+            self.assertEqual(rc_up, int(ExitCode.ROLLBACK_OK), err_up.getvalue())
+            self.assertEqual(read_secure_file(ctx_up.config_path), orig_conf)
+            self.assertEqual(read_secure_file(ctx_up.client_config_path("alice")), orig_alice)
+            self.assertTrue(any(c.args == ("systemctl", "start", "wg-quick@wg0") for c in runner_up.calls))
+            self.assertEqual(len(list(ctx_up.backups_dir.glob("wg0-*"))), 1)
+
+            # 2) Exit 6 preserving & reporting existing archive
+            runner_rb6 = make_standard_runner(iface_up=True, svc_enabled=False)
+            sys_rb6 = make_system_adapter(root / "force-rb6", runner_rb6, is_root=True)
+            ctx_rb6 = ExecutionContext.create(system=sys_rb6)
+            write_sample_server(ctx_rb6, endpoint="198.51.100.2", with_peer=True)
+            runner_rb6.set_response(
+                ["systemctl", "enable", "--now", "wg-quick@wg0"],
+                CommandResult(("systemctl", "enable", "--now", "wg-quick@wg0"), 1, "", "start boom"),
+            )
+            runner_rb6.set_response(
+                ["systemctl", "start", "wg-quick@wg0"],
+                CommandResult(("systemctl", "start", "wg-quick@wg0"), 1, "", "restore start boom"),
+            )
+            err_rb6 = EncodedStringIO()
+            rc_rb6 = main(
+                ["init", "--non-interactive", "--force", "--endpoint", "203.0.113.21"],
+                system=sys_rb6,
+                stdin=EncodedStringIO("", is_tty=False),
+                stdout=EncodedStringIO(),
+                stderr=err_rb6,
+            )
+            self.assertEqual(rc_rb6, int(ExitCode.ROLLBACK_FAILED))
+            err_rb6_text = err_rb6.getvalue()
+            self.assertIn("[ROLLBACK FAILED]", err_rb6_text)
+            self.assertIn("Preserved transaction snapshot for manual restore:", err_rb6_text)
+            self.assertIn("Preserved configuration archive:", err_rb6_text)
+            archives_rb6 = list(ctx_rb6.backups_dir.glob("wg0-*"))
+            self.assertEqual(len(archives_rb6), 1)
+            self.assertIn(str(archives_rb6[0]), err_rb6_text)
+
+            # 3) Subprocess E2E: python3 -m wg_setup peer remove alice --non-interactive --yes --config-dir <tmp>
+            sub_dir = root / "sub-remove-wg"
+            ctx_sub = ExecutionContext.create(config_dir=sub_dir)
+            write_sample_server(ctx_sub, with_peer=True)
+
+            env = dict(os.environ)
+            src_path = str(_REPO_ROOT / "src")
+            env["PYTHONPATH"] = (
+                f"{src_path}{os.pathsep}{env['PYTHONPATH']}"
+                if env.get("PYTHONPATH")
+                else src_path
+            )
+            env["LC_ALL"] = "C"
+            env["TERM"] = "dumb"
+            proc = subprocess.run(
+                [
+                    sys.executable,
+                    "-m",
+                    "wg_setup",
+                    "peer",
+                    "remove",
+                    "alice",
+                    "--non-interactive",
+                    "--yes",
+                    "--config-dir",
+                    str(sub_dir),
+                ],
+                input="",
+                text=True,
+                capture_output=True,
+                env=env,
+                cwd=str(_REPO_ROOT),
+                timeout=15,
+            )
+            self.assertEqual(proc.returncode, 0, proc.stderr)
+            self.assertEqual(proc.stdout, "")
+            self.assertIn("not synchronized (--output-only mode)", proc.stderr)
+            self.assertIn("[OK] Removed peer 'alice'", proc.stderr)
+            assert_pure_ascii_7bit(proc.stderr)
+            self.assertFalse((sub_dir / "clients" / "alice.conf").exists())
+            reloaded_sub = load_server_config_file(sub_dir / "wg0.conf", interface_name="wg0")
+            self.assertEqual(reloaded_sub.peers, [])
+            assert_tree_permissions(sub_dir)
 
 
 if __name__ == "__main__":

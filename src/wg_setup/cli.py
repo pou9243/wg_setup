@@ -52,6 +52,7 @@ from .service import (
     PeerQrOptions,
     PeerRemoveOptions,
     UNSET,
+    _UnsetType,
     _redact_inline_and_tracked,
     _sanitize_error_message,
     _to_ascii_7bit,
@@ -534,18 +535,35 @@ def _validate_global_cli_args(ns: argparse.Namespace) -> tuple[str | None, str]:
 
 
 def _validate_common_peer_policy_args(ns: argparse.Namespace) -> None:
-    """Validate optional --tunnel-mode, --allowed-ips, --dns, --keepalive CLI values."""
+    """Validate and normalize optional --tunnel-mode, --allowed-ips, --dns, --keepalive CLI values."""
     if ns.tunnel_mode is not None:
         try:
-            TunnelMode(ns.tunnel_mode)
+            ns.tunnel_mode = TunnelMode(ns.tunnel_mode)
         except ValueError as exc:
             raise ValidationError("Invalid tunnel mode: expected 'full' or 'split'.") from exc
     if ns.allowed_ips is not None:
-        validate_allowed_ips_csv(ns.allowed_ips)
+        ns.allowed_ips = (
+            validate_allowed_ips_csv(ns.allowed_ips)
+            if isinstance(ns.allowed_ips, str)
+            else list(ns.allowed_ips)
+        )
     if ns.dns is not None:
-        validate_dns_csv(ns.dns)
+        ns._normalized_dns = (
+            validate_dns_csv(ns.dns) if isinstance(ns.dns, str) else ns.dns
+        )
+    else:
+        ns._normalized_dns = UNSET
     if ns.keepalive is not None:
-        validate_keepalive(ns.keepalive)
+        ns.keepalive = validate_keepalive(ns.keepalive)
+
+
+def _resolve_dns_field(ns: argparse.Namespace) -> list[str] | None | _UnsetType:
+    """Return UNSET when --dns was omitted, None for 'none', or normalized IP list."""
+    if hasattr(ns, "_normalized_dns"):
+        return ns._normalized_dns  # type: ignore[no-any-return]
+    if ns.dns is None:
+        return UNSET
+    return validate_dns_csv(ns.dns) if isinstance(ns.dns, str) else ns.dns
 
 
 def _validate_cli_command(ns: argparse.Namespace, ctx: ExecutionContext) -> None:
@@ -560,22 +578,22 @@ def _validate_cli_command(ns: argparse.Namespace, ctx: ExecutionContext) -> None
 
     if command == "init":
         if ns.endpoint is not None:
-            validate_endpoint(ns.endpoint)
+            ns.endpoint = validate_endpoint(ns.endpoint)
         if ns.port is not None:
-            validate_port(ns.port, "port")
+            ns.port = validate_port(ns.port, "port")
         if ns.subnet is not None:
-            validate_ipv4_subnet(ns.subnet)
+            ns.subnet = str(validate_ipv4_subnet(ns.subnet))
         if ns.ipv6_subnet is not None:
-            validate_ipv6_subnet(ns.ipv6_subnet)
+            ns.ipv6_subnet = str(validate_ipv6_subnet(ns.ipv6_subnet))
         _validate_common_peer_policy_args(ns)
         if ns.ssh_ports is not None:
-            validate_ssh_ports(ns.ssh_ports)
+            ns.ssh_ports = tuple(validate_ssh_ports(ns.ssh_ports))
         effective_init_mode = (
             ns.tunnel_mode
             if ns.tunnel_mode is not None
-            else (TunnelMode.FULL.value if ctx.non_interactive else None)
+            else (TunnelMode.FULL if ctx.non_interactive else None)
         )
-        if effective_init_mode == TunnelMode.FULL.value and ns.allowed_ips is not None:
+        if effective_init_mode == TunnelMode.FULL and ns.allowed_ips is not None:
             raise ValidationError("AllowedIPs cannot be specified when tunnel mode is 'full'.")
         return
 
@@ -583,13 +601,13 @@ def _validate_cli_command(ns: argparse.Namespace, ctx: ExecutionContext) -> None
         peer_action = getattr(ns, "peer_action", None)
         if peer_action == "add":
             if ns.name is not None:
-                validate_peer_name(ns.name)
+                ns.name = validate_peer_name(ns.name)
             _validate_common_peer_policy_args(ns)
-            if ns.tunnel_mode == TunnelMode.FULL.value and ns.allowed_ips is not None:
+            if ns.tunnel_mode == TunnelMode.FULL and ns.allowed_ips is not None:
                 raise ValidationError("AllowedIPs cannot be specified when tunnel mode is 'full'.")
             resolve_qrencode_format(ns.qr_format, stdout=ctx.stdout, env=ctx.env)
             if ns.output_path is not None:
-                validate_output_path_syntax(ns.output_path)
+                ns.output_path = validate_output_path_syntax(ns.output_path)
             if ctx.non_interactive:
                 if ns.name is None:
                     raise ValidationError("Peer name is required in --non-interactive mode.")
@@ -601,7 +619,7 @@ def _validate_cli_command(ns: argparse.Namespace, ctx: ExecutionContext) -> None
 
         if peer_action == "remove":
             if ns.name is not None:
-                validate_peer_name(ns.name)
+                ns.name = validate_peer_name(ns.name)
             if ctx.non_interactive:
                 if ns.name is None:
                     raise ValidationError("Peer name is required in --non-interactive mode.")
@@ -614,14 +632,14 @@ def _validate_cli_command(ns: argparse.Namespace, ctx: ExecutionContext) -> None
 
         if peer_action == "show":
             if ns.name is not None:
-                validate_peer_name(ns.name)
+                ns.name = validate_peer_name(ns.name)
             if ctx.non_interactive and ns.name is None:
                 raise ValidationError("Peer name is required in --non-interactive mode.")
             return
 
         if peer_action == "qr":
             if ns.name is not None:
-                validate_peer_name(ns.name)
+                ns.name = validate_peer_name(ns.name)
             resolve_qrencode_format(ns.qr_format, stdout=ctx.stdout, env=ctx.env)
             if ctx.non_interactive and ns.name is None:
                 raise ValidationError("Peer name is required in --non-interactive mode.")
@@ -677,8 +695,8 @@ def _build_init_options(ns: argparse.Namespace) -> InitOptions:
         tunnel_mode=(
             TunnelMode(ns.tunnel_mode) if ns.tunnel_mode is not None else TunnelMode.FULL
         ),
-        allowed_ips=ns.allowed_ips,
-        dns=ns.dns if ns.dns is not None else UNSET,
+        allowed_ips=list(ns.allowed_ips) if ns.allowed_ips is not None else None,
+        dns=_resolve_dns_field(ns),
         use_psk=True if ns.use_psk is None else bool(ns.use_psk),
         keepalive=ns.keepalive if ns.keepalive is not None else DEFAULT_KEEPALIVE,
         store_client_key=True if ns.store_client_key is None else bool(ns.store_client_key),
@@ -700,8 +718,8 @@ def _build_init_overrides(ns: argparse.Namespace) -> InitOverrides:
         tunnel_mode=(
             TunnelMode(ns.tunnel_mode) if ns.tunnel_mode is not None else UNSET
         ),
-        allowed_ips=ns.allowed_ips if ns.allowed_ips is not None else UNSET,
-        dns=ns.dns if ns.dns is not None else UNSET,
+        allowed_ips=list(ns.allowed_ips) if ns.allowed_ips is not None else UNSET,
+        dns=_resolve_dns_field(ns),
         use_psk=ns.use_psk if ns.use_psk is not None else UNSET,
         keepalive=ns.keepalive if ns.keepalive is not None else UNSET,
         store_client_key=ns.store_client_key if ns.store_client_key is not None else UNSET,
@@ -717,8 +735,8 @@ def _build_peer_add_options(ns: argparse.Namespace) -> PeerAddOptions:
     return PeerAddOptions(
         name=ns.name,
         tunnel_mode=TunnelMode(ns.tunnel_mode) if ns.tunnel_mode is not None else None,
-        allowed_ips=ns.allowed_ips,
-        dns=ns.dns if ns.dns is not None else UNSET,
+        allowed_ips=list(ns.allowed_ips) if ns.allowed_ips is not None else None,
+        dns=_resolve_dns_field(ns),
         keepalive=ns.keepalive,
         use_psk=ns.use_psk,
         store_client_key=ns.store_client_key,
@@ -736,8 +754,8 @@ def _build_peer_add_overrides(ns: argparse.Namespace) -> PeerAddOverrides:
     return PeerAddOverrides(
         name=ns.name if ns.name is not None else UNSET,
         tunnel_mode=TunnelMode(ns.tunnel_mode) if ns.tunnel_mode is not None else UNSET,
-        allowed_ips=ns.allowed_ips if ns.allowed_ips is not None else UNSET,
-        dns=ns.dns if ns.dns is not None else UNSET,
+        allowed_ips=list(ns.allowed_ips) if ns.allowed_ips is not None else UNSET,
+        dns=_resolve_dns_field(ns),
         keepalive=ns.keepalive if ns.keepalive is not None else UNSET,
         use_psk=ns.use_psk if ns.use_psk is not None else UNSET,
         store_client_key=ns.store_client_key if ns.store_client_key is not None else UNSET,

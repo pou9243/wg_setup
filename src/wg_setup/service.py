@@ -108,7 +108,8 @@ from .system import DryRunCommandRunner, SystemAdapter
 _T = TypeVar("_T")
 
 _INLINE_SECRET_RE = re.compile(
-    r"(?i)\b(PrivateKey|PresharedKey)\s*=\s*(\S+)",
+    r"(?i)\b(PrivateKey|PresharedKey)[ \t]*=[ \t]*"
+    rf"((?:{re.escape(NOT_STORED_SECRET_VALUE)}|{re.escape(DRY_RUN_KEY_PLACEHOLDER)})(?=$|[ \t\r\n])|[^\t \r\n]+)",
 )
 
 
@@ -508,10 +509,10 @@ class ExecutionContext:
             raise ValidationError("Invalid SystemAdapter instance.")
 
         if config_dir is None:
-            raw_target = base_sys.paths.default_config_dir
+            raw_target = Path(os.path.abspath(str(base_sys.paths.default_config_dir)))
         else:
             base_sys.is_system_config_dir(config_dir)
-            raw_target = Path(os.path.normpath(str(config_dir)))
+            raw_target = Path(os.path.abspath(str(config_dir)))
 
         is_sys = base_sys.is_system_config_dir(raw_target)
         implicit_output_only = not is_sys
@@ -533,7 +534,7 @@ class ExecutionContext:
         resolved_snap_base: Path | None = None
         if snapshot_base_dir is not None:
             base_sys.is_system_config_dir(snapshot_base_dir)
-            resolved_snap_base = Path(os.path.normpath(str(snapshot_base_dir)))
+            resolved_snap_base = Path(os.path.abspath(str(snapshot_base_dir)))
 
         return cls(
             config_dir=raw_target,
@@ -1263,28 +1264,73 @@ def _validate_init_options(
     )
 
 
-def _select_target_firewall_backend(
+def _resolve_init_firewall_and_nat(
+    ctx: ExecutionContext,
     fw_state: FirewallState,
     *,
+    merged_ssh_ports: list[int],
+    port: int,
+    ext_nic: str,
+    enable_ipv6: bool,
     enable_firewall: bool,
-    dry_run: bool,
-) -> FirewallBackend:
-    """Resolve target firewall backend matching FirewallManager.plan_rules."""
-    if fw_state.active_backend != FirewallBackend.NONE:
-        return fw_state.active_backend
-    if not enable_firewall:
-        return FirewallBackend.NONE
-    if fw_state.has_ufw:
-        return FirewallBackend.UFW
-    if fw_state.has_nft:
-        return FirewallBackend.NFTABLES
-    if fw_state.has_iptables:
-        return FirewallBackend.IPTABLES
-    if dry_run:
-        return FirewallBackend.NONE
-    raise WgEnvironmentError(
-        "Cannot enable firewall: none of 'ufw', 'nft', or 'iptables' is installed."
+) -> tuple[FirewallPlan, str, list[str], list[str]]:
+    """Compute FirewallPlan, NAT tool, warnings, and dry-run requirements for init."""
+    warnings: list[str] = []
+    dry_run_reqs: list[str] = []
+
+    if (
+        enable_firewall
+        and fw_state.active_backend == FirewallBackend.NONE
+        and not (fw_state.has_ufw or fw_state.has_nft or fw_state.has_iptables)
+    ):
+        if ctx.dry_run:
+            dry_run_reqs.append("firewall backend (ufw, nftables, or iptables)")
+            if not merged_ssh_ports:
+                raise ConflictError(
+                    "No SSH listening ports detected; refusing to modify firewall rules to prevent "
+                    "SSH lockout. Specify --ssh-port explicitly."
+                )
+        else:
+            raise WgEnvironmentError(
+                "Cannot enable firewall: none of 'ufw', 'nft', or 'iptables' is installed."
+            )
+        fw_plan = FirewallPlan(
+            target_backend=FirewallBackend.NONE,
+            enabling_from_inactive=True,
+            modify_firewall=True,
+            ssh_ports=merged_ssh_ports,
+            wg_port=port,
+            iface=ctx.interface_name,
+            ext_nic=ext_nic,
+            ipv6_enabled=enable_ipv6,
+            commands_preview=[],
+            warnings=[],
+        )
+    else:
+        fw_plan = FirewallManager.plan_rules(
+            fw_state,
+            merged_ssh_ports,
+            port,
+            ctx.interface_name,
+            ext_nic,
+            ipv6_enabled=enable_ipv6,
+            enable_firewall=enable_firewall,
+        )
+        warnings.extend(_sanitize_error_message(w) for w in fw_plan.warnings)
+
+    nat_tool, nat_warnings = select_nat_tool(
+        fw_plan.target_backend,
+        fw_state.has_nft,
+        fw_state.has_iptables,
+        fw_state.has_ip6tables,
+        ipv6_enabled=enable_ipv6,
+        strict=(not ctx.dry_run),
     )
+    warnings.extend(_sanitize_error_message(w) for w in nat_warnings)
+    if ctx.dry_run and nat_warnings:
+        dry_run_reqs.append("NAT tool (iptables/ip6tables or nft)")
+
+    return fw_plan, nat_tool, warnings, dry_run_reqs
 
 
 def preflight_init(ctx: ExecutionContext, options: InitOptions) -> PreflightResult:
@@ -1376,8 +1422,7 @@ def preflight_init(ctx: ExecutionContext, options: InitOptions) -> PreflightResu
         if missing_packages:
             dry_run_reqs.append("wireguard-tools (wg, wg-quick)")
 
-    if options.enable_ipv6 and not ipv6_kernel_available:
-        warnings.append("IPv6 appears disabled in the host kernel; IPv6 forwarding may fail.")
+    base_dry_run_reqs = list(dry_run_reqs)
 
     existing_routes = check_subnet_route_conflict(
         ctx.system.runner,
@@ -1401,61 +1446,24 @@ def preflight_init(ctx: ExecutionContext, options: InitOptions) -> PreflightResu
     ssh_detection = detect_ssh_ports(ctx.system.runner, ctx.system.paths, environ=ctx.env)
     warnings.extend(_sanitize_error_message(w) for w in ssh_detection.warnings)
 
-    target_backend = _select_target_firewall_backend(
-        fw_state,
-        enable_firewall=options.enable_firewall,
-        dry_run=ctx.dry_run,
-    )
-    nat_tool, nat_warnings = select_nat_tool(
-        target_backend,
-        fw_state.has_nft,
-        fw_state.has_iptables,
-        fw_state.has_ip6tables,
-        ipv6_enabled=options.enable_ipv6,
-        strict=(not ctx.dry_run),
-    )
-    warnings.extend(_sanitize_error_message(w) for w in nat_warnings)
-    if ctx.dry_run and nat_warnings:
-        dry_run_reqs.append("NAT tool (iptables/ip6tables or nft)")
+    base_warnings = list(warnings)
+    if options.enable_ipv6 and not ipv6_kernel_available:
+        warnings.append("IPv6 appears disabled in the host kernel; IPv6 forwarding may fail.")
 
     merged_ssh_ports = merge_ssh_ports(ssh_detection, cli_ssh_ports)
-    if options.enable_firewall and fw_state.active_backend == FirewallBackend.NONE and not (
-        fw_state.has_ufw or fw_state.has_nft or fw_state.has_iptables
-    ):
-        if ctx.dry_run:
-            dry_run_reqs.append("firewall backend (ufw, nftables, or iptables)")
-            if not merged_ssh_ports:
-                raise ConflictError(
-                    "No SSH listening ports detected; refusing to modify firewall rules to prevent "
-                    "SSH lockout. Specify --ssh-port explicitly."
-                )
-        else:
-            raise WgEnvironmentError(
-                "Cannot enable firewall: none of 'ufw', 'nft', or 'iptables' is installed."
-            )
-        fw_plan = FirewallPlan(
-            target_backend=FirewallBackend.NONE,
-            enabling_from_inactive=True,
-            modify_firewall=True,
-            ssh_ports=merged_ssh_ports,
-            wg_port=port,
-            iface=ctx.interface_name,
-            ext_nic=ext_nic,
-            ipv6_enabled=options.enable_ipv6,
-            commands_preview=[],
-            warnings=[],
-        )
-    else:
-        fw_plan = FirewallManager.plan_rules(
-            fw_state,
-            merged_ssh_ports,
-            port,
-            ctx.interface_name,
-            ext_nic,
-            ipv6_enabled=options.enable_ipv6,
-            enable_firewall=options.enable_firewall,
-        )
-        warnings.extend(_sanitize_error_message(w) for w in fw_plan.warnings)
+    fw_plan, nat_tool, fw_nat_warnings, fw_nat_dry_reqs = _resolve_init_firewall_and_nat(
+        ctx,
+        fw_state,
+        merged_ssh_ports=merged_ssh_ports,
+        port=port,
+        ext_nic=ext_nic,
+        enable_ipv6=options.enable_ipv6,
+        enable_firewall=options.enable_firewall,
+    )
+    warnings.extend(fw_nat_warnings)
+    dry_run_reqs.extend(fw_nat_dry_reqs)
+    warnings = _dedupe_preserve_order(warnings)
+    dry_run_reqs = _dedupe_preserve_order(dry_run_reqs)
 
     result = PreflightResult(
         is_root=is_root,
@@ -1489,6 +1497,8 @@ def preflight_init(ctx: ExecutionContext, options: InitOptions) -> PreflightResu
     result._firewall_plan = fw_plan  # type: ignore[attr-defined]
     result._nat_tool = nat_tool  # type: ignore[attr-defined]
     result._dry_run_requirements = dry_run_reqs  # type: ignore[attr-defined]
+    result._base_warnings = base_warnings  # type: ignore[attr-defined]
+    result._base_dry_run_requirements = base_dry_run_reqs  # type: ignore[attr-defined]
     return result
 
 
@@ -1521,10 +1531,15 @@ def build_init_plan(
     merged_ssh_ports = merge_ssh_ports(preflight.ssh_detection, cli_ssh_ports)
 
     fw_state: FirewallState | None = getattr(preflight, "_firewall_state", None)
-    fw_plan: FirewallPlan | None = getattr(preflight, "_firewall_plan", None)
-    nat_tool: str | None = getattr(preflight, "_nat_tool", None)
+    fw_plan: FirewallPlan | None = None
 
     if ctx.is_system_mode:
+        check_subnet_route_conflict(
+            ctx.system.runner,
+            ipv4_cidr,
+            ipv6_cidr,
+            ignore_interface=ctx.interface_name if options.force else None,
+        )
         if fw_state is None:
             fw_state = FirewallState(
                 active_backend=preflight.firewall_backend,
@@ -1535,30 +1550,40 @@ def build_init_plan(
                 ipv6_kernel_available=preflight.ipv6_kernel_available,
                 ufw_active=(preflight.firewall_backend == FirewallBackend.UFW),
             )
-        if fw_plan is None:
-            fw_plan = FirewallManager.plan_rules(
-                fw_state,
-                merged_ssh_ports,
-                port,
-                ctx.interface_name,
-                ext_nic,
-                ipv6_enabled=options.enable_ipv6,
-                enable_firewall=options.enable_firewall,
-            )
-        if nat_tool is None:
-            nat_tool, _ = select_nat_tool(
-                fw_plan.target_backend,
-                fw_state.has_nft,
-                fw_state.has_iptables,
-                fw_state.has_ip6tables,
-                ipv6_enabled=options.enable_ipv6,
-                strict=False,
-            )
+        fw_plan, nat_tool, fw_nat_warnings, fw_nat_dry_reqs = _resolve_init_firewall_and_nat(
+            ctx,
+            fw_state,
+            merged_ssh_ports=merged_ssh_ports,
+            port=port,
+            ext_nic=ext_nic,
+            enable_ipv6=options.enable_ipv6,
+            enable_firewall=options.enable_firewall,
+        )
         target_backend_for_nat = fw_plan.target_backend
+
+        base_warnings = getattr(preflight, "_base_warnings", None)
+        plan_warnings = list(base_warnings) if base_warnings is not None else list(preflight.warnings)
+        if options.enable_ipv6 and not preflight.ipv6_kernel_available:
+            plan_warnings.append(
+                "IPv6 appears disabled in the host kernel; IPv6 forwarding may fail."
+            )
+        plan_warnings.extend(fw_nat_warnings)
+        plan_warnings = _dedupe_preserve_order(plan_warnings)
+
+        base_dry_reqs = getattr(preflight, "_base_dry_run_requirements", None)
+        dry_run_reqs = (
+            list(base_dry_reqs)
+            if base_dry_reqs is not None
+            else list(getattr(preflight, "_dry_run_requirements", []))
+        )
+        dry_run_reqs.extend(fw_nat_dry_reqs)
+        dry_run_reqs = _dedupe_preserve_order(dry_run_reqs)
     else:
         fw_plan = None
-        nat_tool = nat_tool or "iptables"
+        nat_tool = getattr(preflight, "_nat_tool", None) or "iptables"
         target_backend_for_nat = FirewallBackend.NONE
+        plan_warnings = list(preflight.warnings)
+        dry_run_reqs = list(getattr(preflight, "_dry_run_requirements", []))
 
     post_up, post_down = build_nat_rules(
         nat_tool,
@@ -1727,7 +1752,6 @@ def build_init_plan(
             f"({'modify' if fw_plan.modify_firewall else 'unchanged'}), SSH ports: {ssh_display}"
         )
 
-    dry_run_reqs = list(getattr(preflight, "_dry_run_requirements", []))
     execution_plan = ExecutionPlan(
         action="init --force" if (options.force and preflight.config_exists) else "init",
         summary_lines=summary_lines,
@@ -1735,7 +1759,7 @@ def build_init_plan(
         rendered_configs={
             str(ctx.config_path): render_server_config(preview_server, redact_secrets=True)
         },
-        warnings=list(preflight.warnings),
+        warnings=plan_warnings,
         dry_run_requirements=dry_run_reqs,
     )
 
@@ -2200,12 +2224,19 @@ def preflight_peer_add(ctx: ExecutionContext, options: PeerAddOptions) -> PeerAd
 
     allocated_ips = allocate_peer_ips(server)
 
-    orphan_client_exists = _inspect_regular_file_state(ctx.client_config_path(peer_name))
+    orphan_client_path = ctx.client_config_path(peer_name)
+    orphan_client_exists = _inspect_regular_file_state(orphan_client_path)
     warnings: list[str] = []
     if orphan_client_exists:
-        warnings.append(
-            f"Orphan client config '{ctx.client_config_path(peer_name)}' exists and will be replaced."
-        )
+        if effective_store_key:
+            warnings.append(
+                f"Orphan client config '{orphan_client_path}' exists and will be replaced."
+            )
+        else:
+            warnings.append(
+                f"Orphan client config '{orphan_client_path}' exists and will be removed "
+                "(--no-store-client-key)."
+            )
 
     wg_installed = ctx.system.command_exists("wg")
     qrencode_installed = ctx.system.command_exists("qrencode")
@@ -2358,6 +2389,10 @@ def build_peer_add_plan(
     file_changes = [f"Update {ctx.config_path} (0600) with peer '{preflight.peer_name}'"]
     if preflight.effective_store_client_key:
         file_changes.append(f"Write {ctx.client_config_path(preflight.peer_name)} (0600)")
+    elif preflight.orphan_client_config_exists:
+        file_changes.append(
+            f"Remove orphan {ctx.client_config_path(preflight.peer_name)}"
+        )
     if preflight.output_target is not None:
         action_word = "Overwrite" if preflight.output_existed else "Write"
         file_changes.append(f"{action_word} {preflight.output_target} (0600)")
@@ -2605,10 +2640,11 @@ def execute_peer_add(
             )
 
         syncconf_applied = False
+        output_touched = False
 
         def _undo_peer_add() -> None:
             restore_config_snapshot(tx_snapshot_dir, ctx.config_dir, ctx.interface_name)
-            if preflight.output_target is not None:
+            if preflight.output_target is not None and output_touched:
                 _restore_external_file(
                     preflight.output_target,
                     ext_existed,
@@ -2644,9 +2680,13 @@ def execute_peer_add(
                 config_dir=ctx.config_dir,
                 check_managed_dir=True,
             )
+        elif preflight.orphan_client_config_exists:
+            _safe_unlink_regular(ctx.client_config_path(preflight.peer_name))
 
         written_output_path: Path | None = None
         if preflight.output_target is not None:
+            if ext_existed:
+                output_touched = True
             written_output_path = save_client_config_file(
                 preflight.output_target,
                 client_cfg,
@@ -2655,6 +2695,7 @@ def execute_peer_add(
                 config_dir=ctx.config_dir,
                 check_managed_dir=False,
             )
+            output_touched = True
 
         if ctx.is_system_mode and preflight.env.interface_active:
             _sync_live_interface(ctx, server_text)
@@ -3353,6 +3394,7 @@ class PeerQrPrepared:
     qrencode_installed: bool
     missing_packages: list[str] = field(default_factory=list)
     dry_run: bool = False
+    auto_install_deps: bool = False
 
 
 @dataclass
@@ -3451,6 +3493,7 @@ def preflight_peer_qr(ctx: ExecutionContext, options: PeerQrOptions) -> PeerQrPr
         qrencode_installed=qrencode_installed,
         missing_packages=missing_packages,
         dry_run=ctx.dry_run,
+        auto_install_deps=options.auto_install_deps,
     )
 
 
@@ -3460,9 +3503,15 @@ def execute_peer_qr(
     options: PeerQrOptions | None = None,
 ) -> PeerQrResult:
     """Install qrencode if authorized, pipe client config via stdin, and emit QR to stdout."""
-    del options
     if not isinstance(prepared, PeerQrPrepared):
         raise ValidationError("Invalid PeerQrPrepared object.")
+    if options is not None:
+        if not isinstance(options, PeerQrOptions):
+            raise ValidationError("Invalid PeerQrOptions object.")
+        if not isinstance(options.auto_install_deps, bool):
+            raise ValidationError("Invalid auto_install_deps: expected boolean.")
+    if not isinstance(prepared.auto_install_deps, bool):
+        raise ValidationError("Invalid auto_install_deps: expected boolean.")
 
     if ctx.dry_run:
         lines = [
@@ -3485,8 +3534,18 @@ def execute_peer_qr(
     if prepared.missing_packages:
         if ctx.output_only:
             raise WgEnvironmentError(
+                "Missing required command 'qrencode'. "
                 "Package installation is disabled in --output-only / non-system --config-dir mode."
             )
+        allow_install = (
+            options.auto_install_deps if options is not None else prepared.auto_install_deps
+        )
+        if not allow_install:
+            raise WgEnvironmentError(
+                "Required command 'qrencode' is not installed. "
+                "Install 'qrencode' or pass --auto-install-deps."
+            )
+        ctx.system.require_root()
         ctx.system.install_packages(prepared.missing_packages, stderr=ctx.stderr)
 
     qr_output = _run_qrencode_pipe(ctx, prepared.client_config_text, prepared.qrencode_type)

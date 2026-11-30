@@ -35,6 +35,7 @@ _SECRET_LINE_RE = re.compile(
     r"^([ \t]*(?:PrivateKey|PresharedKey)[ \t]*=[ \t]*)(.*)$",
     re.IGNORECASE | re.ASCII,
 )
+_CRLF_SPLIT_RE = re.compile(r"([^\r\n]*)(\r\n|\r|\n|$)")
 _PRESERVED_KEY_PLACEHOLDERS = frozenset({NOT_STORED_SECRET_VALUE, DRY_RUN_KEY_PLACEHOLDER})
 
 _O_NOFOLLOW = getattr(os, "O_NOFOLLOW", 0)
@@ -191,10 +192,43 @@ def _open_and_verify_dir_fd(dir_path: Path, *, mode: int | None = None) -> None:
         os.close(fd)
 
 
-def ensure_secure_dir(path: Path | str, *, mode: int = 0o700) -> Path:
+def _verify_dir_chain_from_anchor(anchor_path: Path, target: Path) -> None:
+    """Verify anchor_path and all existing components down to target.parent are non-symlinks."""
+    anchor_abs = Path(os.path.abspath(anchor_path))
+    target_abs = Path(os.path.abspath(target))
+    try:
+        rel = target_abs.relative_to(anchor_abs)
+    except ValueError as exc:
+        raise ValidationError("Directory path must reside within anchor directory.") from exc
+
+    cur = anchor_abs
+    try:
+        _open_and_verify_dir_fd(cur, mode=None)
+    except FileNotFoundError:
+        return
+
+    for part in rel.parts[:-1]:
+        cur = cur / part
+        try:
+            _open_and_verify_dir_fd(cur, mode=None)
+        except FileNotFoundError:
+            return
+
+
+def ensure_secure_dir(
+    path: Path | str,
+    *,
+    mode: int = 0o700,
+    anchor: Path | None = None,
+) -> Path:
     """Ensure directory exists as a non-symlink directory with strict permissions."""
     raw_str = _validate_path_raw(path, label="directory path")
     target = Path(os.path.normpath(raw_str))
+
+    if anchor is not None:
+        anchor_raw = _validate_path_raw(anchor, label="anchor directory")
+        anchor_path = Path(os.path.normpath(anchor_raw))
+        _verify_dir_chain_from_anchor(anchor_path, target)
 
     try:
         _open_and_verify_dir_fd(target, mode=mode)
@@ -397,12 +431,16 @@ def _create_exclusive_temp_and_write(
 
     try:
         _write_fd_all_and_sync(fd, content, mode=mode, do_truncate=False)
-    except BaseException:
-        os.close(fd)
+    except BaseException as exc:
         try:
-            _safe_unlink_regular(tmp_path)
-        except OSError:
-            pass
+            os.close(fd)
+        finally:
+            try:
+                _safe_unlink_regular(tmp_path)
+            except (OSError, ValidationError):
+                pass
+        if isinstance(exc, OSError):
+            raise ExecutionError(f"Failed to write temporary secure file: {exc}") from exc
         raise
     else:
         os.close(fd)
@@ -468,13 +506,20 @@ def atomic_write_secure_file(
     validate_output_path_syntax(raw_str)
     target = Path(raw_str)
 
+    anchor_dir: Path | None = None
     if check_managed_dir:
         if config_dir is None:
             raise ValidationError("config_dir is required when check_managed_dir is True.")
         cfg_raw = _validate_path_raw(config_dir, label="config directory")
-        _assert_inside_config_dir(target, Path(cfg_raw))
+        cfg_path = Path(os.path.normpath(cfg_raw))
+        try:
+            _open_and_verify_dir_fd(cfg_path, mode=None)
+        except FileNotFoundError:
+            pass
+        _assert_inside_config_dir(target, cfg_path)
+        anchor_dir = cfg_path
 
-    parent_dir = ensure_secure_dir(target.parent, mode=0o700)
+    parent_dir = ensure_secure_dir(target.parent, mode=0o700, anchor=anchor_dir)
     _inspect_target_regular(target, missing_parent_is_conflict=False)
 
     temp_name = f".{target.name}.{secrets.token_hex(8)}.tmp"
@@ -700,7 +745,7 @@ def snapshot_config_dir(config_dir: Path, dst_dir: Path, iface: str) -> Path:
         )
 
     if src_clients_exists:
-        dst_clients = ensure_secure_dir(dst_path / "clients", mode=0o700)
+        dst_clients = ensure_secure_dir(dst_path / "clients", mode=0o700, anchor=dst_path)
         for name, client_text in client_contents.items():
             atomic_write_secure_file(
                 dst_clients / name,
@@ -757,7 +802,7 @@ def restore_config_snapshot(snapshot_dir: Path, config_dir: Path, iface: str) ->
 
     cfg_clients_dir = cfg_path / "clients"
     if snap_clients_exists:
-        ensure_secure_dir(cfg_clients_dir, mode=0o700)
+        ensure_secure_dir(cfg_clients_dir, mode=0o700, anchor=cfg_path)
         for name, text in snap_clients.items():
             atomic_write_secure_file(
                 cfg_clients_dir / name,
@@ -815,7 +860,7 @@ def archive_config_dir(
             raise ValidationError("Invalid archive timestamp format.")
         ts = timestamp
 
-    backups_dir = ensure_secure_dir(cfg_path / "backups", mode=0o700)
+    backups_dir = ensure_secure_dir(cfg_path / "backups", mode=0o700, anchor=cfg_path)
     base_name = f"{valid_iface}-{ts}"
 
     archive_dir: Path | None = None
@@ -857,18 +902,14 @@ def redact_config_text(text: str, *, placeholder: str = REDACTED_VALUE) -> str:
         return text
 
     output_chunks: list[str] = []
-    for raw_line in text.splitlines(keepends=True):
-        if raw_line.endswith("\r\n"):
-            line, eol = raw_line[:-2], "\r\n"
-        elif raw_line.endswith(("\n", "\r")):
-            line, eol = raw_line[:-1], raw_line[-1]
-        else:
-            line, eol = raw_line, ""
-
+    for raw_match in _CRLF_SPLIT_RE.finditer(text):
+        if not raw_match.group(0):
+            continue
+        line, eol = raw_match.group(1), raw_match.group(2)
         match = _SECRET_LINE_RE.match(line)
         if match is not None and match.group(2) not in _PRESERVED_KEY_PLACEHOLDERS:
             output_chunks.append(f"{match.group(1)}{placeholder}{eol}")
         else:
-            output_chunks.append(raw_line)
+            output_chunks.append(raw_match.group(0))
 
     return "".join(output_chunks)

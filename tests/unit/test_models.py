@@ -223,13 +223,25 @@ class TestDataclassModels(unittest.TestCase):
         cli_priv = "SUPER_SECRET_CLIENT_PRIVATE_KEY"
 
         peer = PeerConfig(public_key="PEER_PUBLIC_KEY", name="alice", preshared_key=psk)
+        unmanaged_peer = PeerConfig(
+            public_key="UNMANAGED_PUBLIC_KEY",
+            managed=False,
+            raw_lines=["[Peer]", f"PresharedKey = {psk}"],
+        )
         self.assertNotIn(psk, repr(peer))
+        self.assertNotIn(psk, str(peer))
         self.assertIn("PEER_PUBLIC_KEY", repr(peer))
+        self.assertNotIn(psk, repr(unmanaged_peer))
+        self.assertNotIn(psk, str(unmanaged_peer))
+        self.assertIn("UNMANAGED_PUBLIC_KEY", repr(unmanaged_peer))
 
-        server = ServerConfig(private_key=srv_priv, peers=[peer])
+        server = ServerConfig(private_key=srv_priv, peers=[peer, unmanaged_peer])
         server_repr = repr(server)
+        server_str = str(server)
         self.assertNotIn(srv_priv, server_repr)
+        self.assertNotIn(srv_priv, server_str)
         self.assertNotIn(psk, server_repr)
+        self.assertNotIn(psk, server_str)
 
         client = ClientConfig(
             peer_name="alice",
@@ -240,8 +252,11 @@ class TestDataclassModels(unittest.TestCase):
             endpoint_port=51820,
         )
         client_repr = repr(client)
+        client_str = str(client)
         self.assertNotIn(cli_priv, client_repr)
+        self.assertNotIn(cli_priv, client_str)
         self.assertNotIn(psk, client_repr)
+        self.assertNotIn(psk, client_str)
         self.assertIn("SERVER_PUB_KEY", client_repr)
 
     def test_undo_action_repr_and_equality(self) -> None:
@@ -405,7 +420,7 @@ class TestNetworkAndPortValidators(unittest.TestCase):
         self.assertEqual(validate_ipv4_subnet("192.168.1.0/30"), IPv4Network("192.168.1.0/30"))
         self.assertEqual(validate_ipv4_subnet("128.0.0.0/1"), IPv4Network("128.0.0.0/1"))
 
-        bad_cases = [
+        bad_cases: list[object] = [
             "",
             "0.0.0.0/0",
             "10.8.0.0/31",
@@ -418,11 +433,14 @@ class TestNetworkAndPortValidators(unittest.TestCase):
             "10.8.0.0/24#bad",
             "fd42:42:42::/64",
             "not-a-cidr",
+            None,
+            True,
+            123,
         ]
         for bad in bad_cases:
             with self.subTest(bad=bad):
                 with self.assertRaises(ValidationError) as ctx:
-                    validate_ipv4_subnet(bad)
+                    validate_ipv4_subnet(bad)  # type: ignore[arg-type]
                 _assert_safe_ascii_message(self, ctx.exception)
 
     def test_validate_ipv6_subnet(self) -> None:
@@ -430,7 +448,7 @@ class TestNetworkAndPortValidators(unittest.TestCase):
         self.assertEqual(validate_ipv6_subnet("2001:db8:1::/126"), IPv6Network("2001:db8:1::/126"))
         self.assertEqual(validate_ipv6_subnet("fd00::/96"), IPv6Network("fd00::/96"))
 
-        bad_cases = [
+        bad_cases: list[object] = [
             "",
             "::/0",
             "fd42:42:42::/63",
@@ -444,15 +462,28 @@ class TestNetworkAndPortValidators(unittest.TestCase):
             " 2001:db8::/64",
             "2001:db8::/64\n",
             "10.8.0.0/24",
+            None,
+            True,
+            123,
         ]
         for bad in bad_cases:
             with self.subTest(bad=bad):
                 with self.assertRaises(ValidationError) as ctx:
-                    validate_ipv6_subnet(bad)
+                    validate_ipv6_subnet(bad)  # type: ignore[arg-type]
                 _assert_safe_ascii_message(self, ctx.exception)
 
     def test_validate_port(self) -> None:
-        for val, expected in [(1, 1), (22, 22), (51820, 51820), (65535, 65535), ("1", 1), ("22", 22), ("65535", 65535)]:
+        for val, expected in [
+            (1, 1),
+            (22, 22),
+            (51820, 51820),
+            (65535, 65535),
+            ("1", 1),
+            ("22", 22),
+            ("022", 22),
+            ("0" * 10000 + "22", 22),
+            ("65535", 65535),
+        ]:
             with self.subTest(val=val):
                 self.assertEqual(validate_port(val), expected)
 
@@ -463,8 +494,10 @@ class TestNetworkAndPortValidators(unittest.TestCase):
             -1,
             65536,
             "0",
+            "0" * 10000,
             "-1",
             "65536",
+            "9" * 10000,
             "",
             " 22",
             "22 ",
@@ -497,6 +530,8 @@ class TestNetworkAndPortValidators(unittest.TestCase):
             "",
             "22",
             b"22",
+            bytearray(b"22"),
+            {"22"},
             [""],
             ["22,"],
             [",22"],
@@ -517,11 +552,36 @@ class TestNetworkAndPortValidators(unittest.TestCase):
                 _assert_safe_ascii_message(self, ctx.exception)
 
     def test_validate_keepalive(self) -> None:
-        for val, expected in [(0, 0), (25, 25), (65535, 65535), ("0", 0), ("25", 25), ("65535", 65535)]:
+        for val, expected in [
+            (0, 0),
+            (25, 25),
+            (65535, 65535),
+            ("0", 0),
+            ("25", 25),
+            ("022", 22),
+            ("0" * 10000 + "22", 22),
+            ("65535", 65535),
+        ]:
             with self.subTest(val=val):
                 self.assertEqual(validate_keepalive(val), expected)
 
-        for bad in [True, False, -1, 65536, "-1", "65536", "", " 25", "25\n", "+25", "٢٥", "25;x", None, 25.0]:
+        for bad in [
+            True,
+            False,
+            -1,
+            65536,
+            "-1",
+            "65536",
+            "9" * 10000,
+            "",
+            " 25",
+            "25\n",
+            "+25",
+            "٢٥",
+            "25;x",
+            None,
+            25.0,
+        ]:
             with self.subTest(bad=bad):
                 with self.assertRaises(ValidationError) as ctx:
                     validate_keepalive(bad)  # type: ignore[arg-type]
@@ -553,7 +613,7 @@ class TestEndpointAllowedIpsDnsAndOutputValidators(unittest.TestCase):
         too_long_254 = f"{'a' * 63}.{'b' * 63}.{'c' * 63}.{'d' * 58}.com"
         self.assertEqual(len(too_long_254), 254)
 
-        bad_cases = [
+        bad_cases: list[object] = [
             "",
             "[2001:db8::1]",
             "[::1]",
@@ -578,11 +638,14 @@ class TestEndpointAllowedIpsDnsAndOutputValidators(unittest.TestCase):
             "12345",
             "foo.123",
             "vpn.한국.com",
+            None,
+            True,
+            123,
         ]
         for bad in bad_cases:
             with self.subTest(bad=bad):
                 with self.assertRaises(ValidationError) as ctx:
-                    validate_endpoint(bad)
+                    validate_endpoint(bad)  # type: ignore[arg-type]
                 _assert_safe_ascii_message(self, ctx.exception)
 
     def test_format_endpoint_address(self) -> None:
@@ -614,7 +677,7 @@ class TestEndpointAllowedIpsDnsAndOutputValidators(unittest.TestCase):
             ["2001:db8::/32"],
         )
 
-        bad_cases = [
+        bad_cases: list[object] = [
             "",
             ",",
             "10.8.0.0/24,",
@@ -627,11 +690,14 @@ class TestEndpointAllowedIpsDnsAndOutputValidators(unittest.TestCase):
             "10.8.0.0/24\n",
             "10.8.0.0/24#x",
             "not_a_cidr",
+            None,
+            True,
+            123,
         ]
         for bad in bad_cases:
             with self.subTest(bad=bad):
                 with self.assertRaises(ValidationError) as ctx:
-                    validate_allowed_ips_csv(bad)
+                    validate_allowed_ips_csv(bad)  # type: ignore[arg-type]
                 _assert_safe_ascii_message(self, ctx.exception)
 
     def test_validate_dns_csv(self) -> None:
@@ -649,7 +715,7 @@ class TestEndpointAllowedIpsDnsAndOutputValidators(unittest.TestCase):
             ["2001:4860:4860::8888"],
         )
 
-        bad_cases = [
+        bad_cases: list[object] = [
             "",
             ",",
             "1.1.1.1,",
@@ -665,11 +731,14 @@ class TestEndpointAllowedIpsDnsAndOutputValidators(unittest.TestCase):
             "999.999.999.999",
             "1.1.1.1\n",
             "1.1.1.1;x",
+            None,
+            True,
+            123,
         ]
         for bad in bad_cases:
             with self.subTest(bad=bad):
                 with self.assertRaises(ValidationError) as ctx:
-                    validate_dns_csv(bad)
+                    validate_dns_csv(bad)  # type: ignore[arg-type]
                 _assert_safe_ascii_message(self, ctx.exception)
 
     def test_validate_output_path_syntax(self) -> None:
@@ -689,6 +758,8 @@ class TestEndpointAllowedIpsDnsAndOutputValidators(unittest.TestCase):
             "   ",
             "\t",
             "/tmp/out/",
+            "out/",
+            "/tmp/out/.",
             "/",
             ".",
             "..",
@@ -730,6 +801,24 @@ class TestEndpointAllowedIpsDnsAndOutputValidators(unittest.TestCase):
             with self.subTest(fn=fn):
                 with self.assertRaises(ValidationError) as ctx:
                     fn(payload)
+                _assert_safe_ascii_message(self, ctx.exception)
+                self.assertNotIn(secret, str(ctx.exception))
+
+        # Non-control, non-INI secret payloads must also never leak via downstream parsing errors.
+        non_ini_cases = [
+            ("validate_ipv4_subnet", lambda: validate_ipv4_subnet(f"{secret}/24")),
+            ("validate_ipv6_subnet", lambda: validate_ipv6_subnet(f"{secret}/64")),
+            ("validate_allowed_ips_csv", lambda: validate_allowed_ips_csv(f"{secret}/24")),
+            ("validate_allowed_ips_csv_plain", lambda: validate_allowed_ips_csv(secret)),
+            ("validate_dns_csv", lambda: validate_dns_csv(secret)),
+            ("format_endpoint_address_host", lambda: format_endpoint_address(f"{secret}/24", 51820)),
+            ("format_endpoint_address_colon", lambda: format_endpoint_address(f"{secret}:51820", 51820)),
+            ("format_endpoint_address_port", lambda: format_endpoint_address("2001:db8::1", secret)),  # type: ignore[arg-type]
+        ]
+        for label, call in non_ini_cases:
+            with self.subTest(non_ini_case=label):
+                with self.assertRaises(ValidationError) as ctx:
+                    call()
                 _assert_safe_ascii_message(self, ctx.exception)
                 self.assertNotIn(secret, str(ctx.exception))
 

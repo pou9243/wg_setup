@@ -27,6 +27,7 @@ from .models import (
     ServerConfig,
     ValidationError,
     WgEnvironmentError,
+    _has_control_char,
     validate_endpoint,
     validate_interface_name,
     validate_ipv4_subnet,
@@ -518,7 +519,20 @@ def detect_public_ip(
     if probe_fn is not None:
         probed = probe_fn()
         if probed is not None and probed != "":
-            return validate_endpoint(probed)
+            canonical = validate_endpoint(probed)
+            if "%" in canonical:
+                raise ValidationError("Invalid public IP: IPv6 zone ID is not allowed.")
+            try:
+                ip_obj = ip_address(canonical)
+            except ValueError as exc:
+                raise ValidationError(
+                    "Invalid public IP: probed address must be a valid IPv4 or IPv6 address."
+                ) from exc
+            if not _is_public_routable_ip(ip_obj):
+                raise ValidationError(
+                    "Invalid public IP: probed address must be globally routable."
+                )
+            return str(ip_obj)
 
     for flag, family_keyword in (("-4", "inet"), ("-6", "inet6")):
         if valid_nic is not None:
@@ -949,7 +963,7 @@ def _detect_env_ssh_ports(environ: Mapping[str, str] | None) -> list[int]:
     """Extract server SSH port from the 4th token of SSH_CONNECTION (Source D)."""
     env_map = os.environ if environ is None else environ
     raw_conn = env_map.get("SSH_CONNECTION", "")
-    if not isinstance(raw_conn, str) or not raw_conn.strip():
+    if not isinstance(raw_conn, str) or not raw_conn.strip() or _has_control_char(raw_conn):
         return []
     tokens = raw_conn.split()
     if len(tokens) < 4:

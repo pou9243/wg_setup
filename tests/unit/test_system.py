@@ -5,6 +5,7 @@ from __future__ import annotations
 from collections import deque
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import FrozenInstanceError, dataclass
+import errno
 import io
 import os
 from pathlib import Path
@@ -304,6 +305,7 @@ class TestSubprocessCommandRunner(unittest.TestCase):
         self.assertEqual(ctx_err.exception.exit_code, ExitCode.RUNTIME_ERROR)
         self.assertNotIn(secret, str(ctx_err.exception))
         self.assertIn(REDACTED_VALUE, str(ctx_err.exception))
+        self.assertIsNone(ctx_err.exception.__cause__)
 
         def raise_valerror(*_args: object, **_kwargs: object) -> subprocess.CompletedProcess[str]:
             raise ValueError(f"bad value {secret}")
@@ -313,6 +315,72 @@ class TestSubprocessCommandRunner(unittest.TestCase):
             runner_val.run(["wg", "pubkey"], input_text=secret, redact_input=True)
         self.assertNotIn(secret, str(ctx_val.exception))
         self.assertIn(REDACTED_VALUE, str(ctx_val.exception))
+        self.assertIsNone(ctx_val.exception.__cause__)
+
+    def test_subprocess_error_redaction_cause_suppression_and_ascii_sanitization(self) -> None:
+        secret = "SUBPROC_SECRET_TOKEN_98765"
+
+        def raise_timeout(*_args: object, **_kwargs: object) -> subprocess.CompletedProcess[str]:
+            raise subprocess.TimeoutExpired(
+                cmd=["wg", "pubkey"],
+                timeout=5,
+                output=f"partial stdout {secret}\x1b[31m\ufffd".encode("utf-8"),
+                stderr=f"PrivateKey = {secret}\n\x00한글",
+            )
+
+        runner_to = SubprocessCommandRunner(subprocess_run=raise_timeout)
+        with self.assertRaises(ExecutionError) as ctx_to:
+            runner_to.run(["wg", "pubkey"], input_text=secret, redact_input=True)
+        msg_to = str(ctx_to.exception)
+        self.assertNotIn(secret, msg_to)
+        self.assertIn(REDACTED_VALUE, msg_to)
+        self.assertIsNone(ctx_to.exception.__cause__)
+        self.assertTrue(msg_to.isascii())
+        self.assertTrue(all(0x20 <= ord(ch) < 0x7F for ch in msg_to))
+
+        def raise_called(*_args: object, **_kwargs: object) -> subprocess.CompletedProcess[str]:
+            raise subprocess.CalledProcessError(
+                returncode=2,
+                cmd=["wg", "pubkey"],
+                output=f"stdout leak {secret}",
+                stderr=f"err \x1b[31m{secret}\x1b[0m \ufffd".encode("utf-8"),
+            )
+
+        runner_cpe = SubprocessCommandRunner(subprocess_run=raise_called)
+        with self.assertRaises(ExecutionError) as ctx_cpe:
+            runner_cpe.run(["wg", "pubkey"], input_text=secret, redact_input=True)
+        msg_cpe = str(ctx_cpe.exception)
+        self.assertNotIn(secret, msg_cpe)
+        self.assertIn(REDACTED_VALUE, msg_cpe)
+        self.assertIsNone(ctx_cpe.exception.__cause__)
+        self.assertTrue(msg_cpe.isascii())
+        self.assertTrue(all(0x20 <= ord(ch) < 0x7F for ch in msg_cpe))
+
+        # Non-redacted SubprocessError retains __cause__ and still sanitizes to 7-bit ASCII.
+        with self.assertRaises(ExecutionError) as ctx_plain:
+            runner_cpe.run(["wg", "pubkey"], redact_input=False)
+        self.assertIsInstance(ctx_plain.exception.__cause__, subprocess.CalledProcessError)
+        self.assertTrue(str(ctx_plain.exception).isascii())
+        self.assertTrue(all(0x20 <= ord(ch) < 0x7F for ch in str(ctx_plain.exception)))
+
+        # Non-zero exit code stderr with ANSI escape sequences, \ufffd, and non-ASCII is sanitized.
+        def fake_non_ascii_fail(cmd: list[str], **_kwargs: object) -> subprocess.CompletedProcess[str]:
+            return subprocess.CompletedProcess(
+                cmd,
+                1,
+                stdout="",
+                stderr="\x1b[31merror:\x1b[0m invalid \ufffd token 한글 \x07\x7f\x85\n",
+            )
+
+        runner_ascii = SubprocessCommandRunner(subprocess_run=fake_non_ascii_fail)
+        with self.assertRaises(ExecutionError) as ctx_ascii:
+            runner_ascii.run(["wg", "show", "wg0"], check=True)
+        err_msg = str(ctx_ascii.exception)
+        self.assertTrue(err_msg.isascii())
+        self.assertTrue(all(0x20 <= ord(ch) < 0x7F for ch in err_msg))
+        self.assertIn("error: invalid", err_msg)
+        self.assertNotIn("\x1b", err_msg)
+        self.assertNotIn("\ufffd", err_msg)
 
     def test_redaction_on_success_and_failure_and_stream_isolation(self) -> None:
         secret = "cGFzc3dvcmRrZXkxMjM0NTY3ODkwMTIzNDU2Nzg5MDE="
@@ -472,30 +540,112 @@ class TestDryRunCommandRunner(unittest.TestCase):
         self.assertIsNone(runner.recorded_calls[0].input_text)
         self.assertEqual(len(delegate.calls), 2)
 
-        # Mutating commands (including dangerous flags on otherwise read-only binaries) are never delegated.
-        runner.run(["wg", "syncconf", "wg0", "/tmp/.wg0.tmp"])
-        runner.run(["systemctl", "enable", "--now", "wg-quick@wg0"])
-        runner.run(["ip", "route", "add", "10.9.0.0/24", "dev", "wg0"])
-        runner.run(["sysctl", "-n", "-w", "net.ipv4.ip_forward=1"])
-        runner.run(["ss", "-K", "dport", "=", "22"])
-        runner.run(["iptables-save", "-f", "/tmp/rules"])
-        self.assertEqual(
-            runner.recorded_commands[1:],
-            [
-                "[DRY-RUN] wg syncconf wg0 /tmp/.wg0.tmp",
-                "[DRY-RUN] systemctl enable --now wg-quick@wg0",
-                "[DRY-RUN] ip route add 10.9.0.0/24 dev wg0",
-                "[DRY-RUN] sysctl -n -w net.ipv4.ip_forward=1",
-                "[DRY-RUN] ss -K dport = 22",
-                "[DRY-RUN] iptables-save -f /tmp/rules",
-            ],
-        )
+        # Mutating commands (including dangerous flags/forms on read-only binaries) are never delegated.
+        mutating_cmds = [
+            ["wg", "syncconf", "wg0", "/tmp/.wg0.tmp"],
+            ["systemctl", "enable", "--now", "wg-quick@wg0"],
+            ["ip", "route", "add", "10.9.0.0/24", "dev", "wg0"],
+            ["sysctl", "-n", "-w", "net.ipv4.ip_forward=1"],
+            ["sysctl", "-n", "net.ipv4.ip_forward=1"],
+            ["sysctl", "-n", "-f", "/tmp/x"],
+            ["sysctl", "-n", "--file", "/tmp/x"],
+            ["sysctl", "-n", "-nw", "k=1"],
+            ["sysctl", "-n", "-np", "/tmp/x"],
+            ["sysctl", "-n", "-nf", "/tmp/x"],
+            ["sysctl", "-n", "-p/tmp/x"],
+            ["sysctl", "-n", "-f/tmp/x"],
+            ["ss", "-K", "dport", "=", "22"],
+            ["ss", "-tK"],
+            ["ss", "-D", "/tmp/d"],
+            ["ss", "-F", "/tmp/f"],
+            ["ss", "--kill"],
+            ["ss", "--diag=/tmp/d"],
+            ["ss", "--filter=/tmp/f"],
+            ["iptables-save", "-f", "/tmp/rules"],
+            ["iptables-save", "-f/tmp/r"],
+            ["iptables-save", "--file=/tmp/r"],
+            ["iptables-save", "-M/tmp/mod"],
+            ["iptables-save", "--modprobe=/tmp/mod"],
+            ["ip6tables-save", "-f/tmp/r"],
+            ["nft", "list", "ruleset", ";", "flush", "ruleset"],
+            ["nft", "list", "ruleset;flush"],
+        ]
+        prev_delegate_calls = len(delegate.calls)
+        prev_recorded_len = len(runner.recorded_commands)
+        for cmd in mutating_cmds:
+            runner.run(cmd)
+        self.assertEqual(len(delegate.calls), prev_delegate_calls)
+        self.assertEqual(len(runner.recorded_commands) - prev_recorded_len, len(mutating_cmds))
+        self.assertIn("[DRY-RUN] sysctl -n net.ipv4.ip_forward=1", runner.recorded_commands)
+        self.assertIn("[DRY-RUN] sysctl -n -p/tmp/x", runner.recorded_commands)
+        self.assertIn("[DRY-RUN] ss -tK", runner.recorded_commands)
+        self.assertIn("[DRY-RUN] iptables-save -f/tmp/r", runner.recorded_commands)
+        self.assertIn("[DRY-RUN] ip6tables-save -f/tmp/r", runner.recorded_commands)
+        self.assertIn("[DRY-RUN] nft list ruleset ';' flush ruleset", runner.recorded_commands)
+
+        # ufw --version is a safe read-only probe and IS delegated.
+        delegate.set_response(["ufw", "--version"], CommandResult(("ufw", "--version"), 0, "ufw 0.36.2\n", ""))
+        ufw_ver = runner.run(["ufw", "--version"])
+        self.assertEqual(ufw_ver.stdout, "ufw 0.36.2\n")
+        self.assertEqual(len(delegate.calls), prev_delegate_calls + 1)
 
         # which() resolution order: which_map (including explicit None) -> read_delegate -> None.
         self.assertIsNone(runner.which("qrencode"))
         self.assertEqual(runner.which("nft"), "/usr/sbin/nft")
         self.assertEqual(runner.which("wg"), "/usr/bin/wg")
         self.assertIsNone(runner.which("unknown"))
+
+    def test_wg_pubkey_delegation_and_which_map_boundaries(self) -> None:
+        # 1. Present read_delegate delegates ("wg", "pubkey") when input_text is provided.
+        delegate = MockRunner(
+            responses={("wg", "pubkey"): CommandResult(("wg", "pubkey"), 0, "DERIVED_PUB\n", "")}
+        )
+        dry = DryRunCommandRunner(read_delegate=delegate)
+        res = dry.run(["wg", "pubkey"], input_text="SECRET_PRIV\n", redact_input=True)
+        self.assertEqual(res.stdout, "DERIVED_PUB\n")
+        self.assertEqual(dry.recorded_commands, [])
+        self.assertEqual(len(delegate.calls), 1)
+
+        # 2. Propagates WgEnvironmentError from read_delegate.
+        missing_delegate = MockRunner(
+            responses={("wg", "pubkey"): WgEnvironmentError("Required command not found: wg.")}
+        )
+        dry_missing = DryRunCommandRunner(read_delegate=missing_delegate)
+        with self.assertRaises(WgEnvironmentError):
+            dry_missing.run(["wg", "pubkey"], input_text="SECRET_PRIV\n", redact_input=True)
+
+        # 3. which_map={"wg": None} fails with WgEnvironmentError without invoking delegate or recording.
+        delegate_blocked = MockRunner(
+            responses={("wg", "pubkey"): CommandResult(("wg", "pubkey"), 0, "DERIVED_PUB\n", "")}
+        )
+        dry_none = DryRunCommandRunner(read_delegate=delegate_blocked, which_map={"wg": None})
+        with self.assertRaises(WgEnvironmentError) as ctx_none:
+            dry_none.run(["wg", "pubkey"], input_text="SECRET_PRIV\n", redact_input=True)
+        self.assertEqual(ctx_none.exception.exit_code, ExitCode.ENV_ERROR)
+        self.assertEqual(delegate_blocked.calls, [])
+        self.assertEqual(dry_none.recorded_commands, [])
+
+        # 4. input_text=None or extra args ("wg", "pubkey", "extra") are NOT delegated and ARE recorded.
+        dry.run(["wg", "pubkey"], input_text=None)
+        dry.run(["wg", "pubkey", "extra"], input_text="SECRET_PRIV\n", redact_input=True)
+        self.assertEqual(
+            dry.recorded_commands,
+            ["[DRY-RUN] wg pubkey", "[DRY-RUN] wg pubkey extra"],
+        )
+        self.assertIsNone(dry.recorded_calls[1].input_text)
+        self.assertEqual(len(delegate.calls), 1)
+
+        # 5. readonly_prefixes=() disables wg pubkey delegation, whereas [("wg", "pubkey")] enables it.
+        dry_empty_prefixes = DryRunCommandRunner(read_delegate=delegate, readonly_prefixes=())
+        dry_empty_prefixes.run(["wg", "pubkey"], input_text="SECRET_PRIV\n", redact_input=True)
+        self.assertEqual(dry_empty_prefixes.recorded_commands, ["[DRY-RUN] wg pubkey"])
+        self.assertEqual(len(delegate.calls), 1)
+
+        dry_explicit = DryRunCommandRunner(read_delegate=delegate, readonly_prefixes=[("wg", "pubkey")])
+        res_explicit = dry_explicit.run(["wg", "pubkey"], input_text="SECRET_PRIV\n", redact_input=True)
+        self.assertEqual(res_explicit.stdout, "DERIVED_PUB\n")
+        self.assertEqual(dry_explicit.recorded_commands, [])
+        self.assertEqual(len(delegate.calls), 2)
 
     def test_custom_readonly_prefixes_and_invalid_args(self) -> None:
         delegate = MockRunner(
@@ -563,6 +713,22 @@ class TestSystemAdapterEnvironmentAndProbes(unittest.TestCase):
                     with self.assertRaises(ValidationError):
                         adapter.is_system_config_dir(bad)  # type: ignore[arg-type]
 
+            # Symlink loop (real cycle and explicit ELOOP) fails with ValidationError.
+            loop_a = root / "loop_a"
+            loop_b = root / "loop_b"
+            os.symlink(loop_b, loop_a)
+            os.symlink(loop_a, loop_b)
+            with self.assertRaises(ValidationError):
+                adapter.is_system_config_dir(loop_a)
+
+            with mock.patch.object(
+                Path,
+                "resolve",
+                side_effect=OSError(errno.ELOOP, "Too many levels of symbolic links"),
+            ):
+                with self.assertRaises(ValidationError):
+                    adapter.is_system_config_dir(other_dir)
+
     def test_detect_os_and_require_supported_os(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
@@ -606,6 +772,40 @@ class TestSystemAdapterEnvironmentAndProbes(unittest.TestCase):
                 with self.assertRaises(WgEnvironmentError) as ctx_unsup:
                     adapter.require_supported_os()
                 self.assertEqual(ctx_unsup.exception.exit_code, ExitCode.ENV_ERROR)
+
+            # Malformed lines, missing VERSION_ID, control chars, ANSI escapes, and non-ASCII os-release.
+            paths.os_release.write_text(
+                "MALFORMED_NO_EQUALS\nID=ubuntu\nVERSION_ID=\"24.04\"\n",
+                encoding="utf-8",
+            )
+            self.assertEqual(adapter.detect_os(), ("ubuntu", "24.04", True))
+
+            paths.os_release.write_text('ID=ubuntu\nNAME="Ubuntu"\n', encoding="utf-8")
+            self.assertEqual(adapter.detect_os(), ("ubuntu", "", False))
+            with self.assertRaises(WgEnvironmentError) as ctx_missing_ver:
+                adapter.require_supported_os()
+            self.assertEqual(ctx_missing_ver.exception.exit_code, ExitCode.ENV_ERROR)
+
+            for weird_os in (
+                'ID="arch\ufffd한글"\nVERSION_ID="2026\x1b[31m"\n',
+                'ID=ubuntu\nVERSION_ID="24.04\x00"\n',
+                'ID="\x1b[31m"\nVERSION_ID="1.0"\n',
+            ):
+                paths.os_release.write_text(weird_os, encoding="utf-8")
+                _, _, is_ok = adapter.detect_os()
+                self.assertFalse(is_ok)
+                with self.assertRaises(WgEnvironmentError) as ctx_weird:
+                    adapter.require_supported_os()
+                msg_weird = str(ctx_weird.exception)
+                self.assertTrue(msg_weird.isascii())
+                self.assertTrue(all(0x20 <= ord(ch) < 0x7F for ch in msg_weird))
+
+            # Non-regular os-release (directory / FIFO) is ignored safely.
+            paths.os_release.unlink()
+            paths.os_release.mkdir()
+            self.assertEqual(adapter.detect_os(), ("", "", False))
+            with self.assertRaises(WgEnvironmentError):
+                adapter.require_supported_os()
 
     def test_check_and_require_tun_device(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
@@ -734,7 +934,7 @@ class TestSystemAdapterPackagesSysctlAndServices(unittest.TestCase):
                 ),
             }
         )
-        adapter = SystemAdapter(runner=runner)
+        adapter = SystemAdapter(runner=runner, geteuid=lambda: 0)
 
         # Empty package sequence is a no-op
         adapter.install_packages([])
@@ -745,6 +945,15 @@ class TestSystemAdapterPackagesSysctlAndServices(unittest.TestCase):
             with self.subTest(bad=bad):
                 with self.assertRaises(ValidationError):
                     adapter.install_packages(bad)  # type: ignore[arg-type]
+
+        # Non-root fails immediately with WgEnvironmentError (Exit 3) and zero runner calls.
+        nonroot_runner = MockRunner()
+        nonroot_adapter = SystemAdapter(runner=nonroot_runner, geteuid=lambda: 1000)
+        nonroot_adapter.install_packages([])
+        with self.assertRaises(WgEnvironmentError) as nonroot_ctx:
+            nonroot_adapter.install_packages(["wireguard-tools"], stderr=io.StringIO())
+        self.assertEqual(nonroot_ctx.exception.exit_code, ExitCode.ENV_ERROR)
+        self.assertEqual(nonroot_runner.calls, [])
 
         err_stream = io.StringIO()
         real_stdout = io.StringIO()
@@ -766,15 +975,44 @@ class TestSystemAdapterPackagesSysctlAndServices(unittest.TestCase):
             self.assertEqual(call.env, {"DEBIAN_FRONTEND": "noninteractive", "LC_ALL": "C"})
             self.assertIs(call.stream_to_stderr, err_stream)
 
-        # apt-get failure raises WgEnvironmentError (Exit 3)
+        # apt-get update failure raises WgEnvironmentError (Exit 3)
         failing_runner = MockRunner(
             responses={
                 ("apt-get", "update", "-qq"): CommandResult(("apt-get", "update", "-qq"), 100, "", "E: Lock"),
             }
         )
         with self.assertRaises(WgEnvironmentError) as ctx:
-            SystemAdapter(runner=failing_runner).install_packages(["wireguard-tools"], stderr=io.StringIO())
+            SystemAdapter(runner=failing_runner, geteuid=lambda: 0).install_packages(
+                ["wireguard-tools"], stderr=io.StringIO()
+            )
         self.assertEqual(ctx.exception.exit_code, ExitCode.ENV_ERROR)
+
+        # apt-get install failure raises WgEnvironmentError (Exit 3)
+        install_fail_runner = MockRunner(
+            responses={
+                ("apt-get", "update", "-qq"): CommandResult(("apt-get", "update", "-qq"), 0, "", ""),
+                ("apt-get", "install", "-y", "-qq", "wireguard-tools"): CommandResult(
+                    ("apt-get", "install", "-y", "-qq", "wireguard-tools"), 100, "", "E: Unable to locate package"
+                ),
+            }
+        )
+        with self.assertRaises(WgEnvironmentError) as install_ctx:
+            SystemAdapter(runner=install_fail_runner, geteuid=lambda: 0).install_packages(
+                ["wireguard-tools"], stderr=io.StringIO()
+            )
+        self.assertEqual(install_ctx.exception.exit_code, ExitCode.ENV_ERROR)
+
+        # Missing apt-get (FileNotFoundError) maps to WgEnvironmentError (Exit 3)
+        def raise_no_apt(*_args: object, **_kwargs: object) -> subprocess.CompletedProcess[str]:
+            raise FileNotFoundError("apt-get")
+
+        missing_apt_adapter = SystemAdapter(
+            runner=SubprocessCommandRunner(subprocess_run=raise_no_apt),
+            geteuid=lambda: 0,
+        )
+        with self.assertRaises(WgEnvironmentError) as missing_apt_ctx:
+            missing_apt_adapter.install_packages(["wireguard-tools"], stderr=io.StringIO())
+        self.assertEqual(missing_apt_ctx.exception.exit_code, ExitCode.ENV_ERROR)
 
     def test_safe_file_helpers_block_symlinks_dirs_and_fifos(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
@@ -813,6 +1051,23 @@ class TestSystemAdapterPackagesSysctlAndServices(unittest.TestCase):
             with self.assertRaises(ExecutionError):
                 adapter.apply_sysctl(enable_ipv6=False)
             self.assertEqual(sysctl_target.read_text(encoding="utf-8"), "unchanged\n")
+
+            # Post-open OSError and short/zero write in _safe_write_text/_safe_read_text/_safe_unlink map to ExecutionError.
+            safe_file = root / "write_err.conf"
+            with mock.patch("wg_setup.system.os.write", side_effect=OSError(errno.ENOSPC, "No space")):
+                with self.assertRaises(ExecutionError):
+                    adapter._safe_write_text(safe_file, "abc")
+            with mock.patch("wg_setup.system.os.write", return_value=0):
+                with self.assertRaises(ExecutionError):
+                    adapter._safe_write_text(safe_file, "abc")
+            with mock.patch("wg_setup.system.os.read", side_effect=OSError(errno.EIO, "io err")):
+                with self.assertRaises(ExecutionError):
+                    adapter._safe_read_text(safe_file)
+            with self.assertRaises(FileNotFoundError):
+                adapter._safe_read_text(root / "missing_file.conf")
+            with mock.patch("wg_setup.system.os.unlink", side_effect=OSError(errno.EACCES, "denied")):
+                with self.assertRaises(ExecutionError):
+                    adapter._safe_unlink(safe_file)
 
     def test_apply_and_restore_sysctl_new_file_and_failure_rollback(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
@@ -904,6 +1159,40 @@ class TestSystemAdapterPackagesSysctlAndServices(unittest.TestCase):
                 ],
             )
 
+            # Commented or prefix-similar keys must NOT suppress runtime sysctl -w restoration.
+            for preexisting_text in (
+                "# net.ipv4.ip_forward = 0\n",
+                "; net.ipv4.ip_forward = 0\n",
+                "net.ipv4.ip_forward_use_pmtu = 0\n",
+            ):
+                with self.subTest(preexisting_text=preexisting_text):
+                    paths.sysctl_conf_path.write_text(preexisting_text, encoding="utf-8")
+                    rb_runner = MockRunner(
+                        responses={
+                            ("sysctl", "-n", "net.ipv4.ip_forward"): CommandResult(
+                                ("sysctl", "-n", "net.ipv4.ip_forward"), 0, "0\n", ""
+                            ),
+                            ("sysctl", "-w", "net.ipv4.ip_forward=0"): CommandResult(
+                                ("sysctl", "-w", "net.ipv4.ip_forward=0"), 0, "", ""
+                            ),
+                        }
+                    )
+                    rb_runner.queue_responses(
+                        ("sysctl", "-p", str(paths.sysctl_conf_path)),
+                        [
+                            CommandResult(("sysctl", "-p", str(paths.sysctl_conf_path)), 1, "", "apply error"),
+                            CommandResult(("sysctl", "-p", str(paths.sysctl_conf_path)), 0, "", ""),
+                        ],
+                    )
+                    rb_adapter = SystemAdapter(runner=rb_runner, paths=paths)
+                    with self.assertRaises(ExecutionError):
+                        rb_adapter.apply_sysctl(enable_ipv6=False)
+                    self.assertEqual(paths.sysctl_conf_path.read_text(encoding="utf-8"), preexisting_text)
+                    self.assertIn(
+                        ("sysctl", "-w", "net.ipv4.ip_forward=0"),
+                        [c.args for c in rb_runner.calls],
+                    )
+
     def test_service_lifecycle_and_all_four_restore_combinations(self) -> None:
         runner = MockRunner(
             responses={
@@ -967,6 +1256,21 @@ class TestSystemAdapterPackagesSysctlAndServices(unittest.TestCase):
             ],
         )
 
+        # Combination 2c: (True, False) when service inactive but interface up -> wg-quick down + enable
+        runner.calls.clear()
+        runner.set_response(("systemctl", "is-active", "wg-quick@wg0"), CommandResult(("systemctl", "is-active", "wg-quick@wg0"), 3, "inactive\n"))
+        runner.set_response(("wg", "show", "wg0"), CommandResult(("wg", "show", "wg0"), 0, "interface: wg0\n"))
+        adapter.restore_service_state("wg0", was_enabled=True, was_up=False)
+        self.assertEqual(
+            [c.args for c in runner.calls],
+            [
+                ("systemctl", "is-active", "wg-quick@wg0"),
+                ("wg", "show", "wg0"),
+                ("wg-quick", "down", "wg0"),
+                ("systemctl", "enable", "wg-quick@wg0"),
+            ],
+        )
+
         # Combination 3: (False, True) when currently enabled & down -> disable + start (no enable --now)
         runner.calls.clear()
         runner.set_response(("systemctl", "is-enabled", "wg-quick@wg0"), CommandResult(("systemctl", "is-enabled", "wg-quick@wg0"), 0, "enabled\n"))
@@ -984,9 +1288,24 @@ class TestSystemAdapterPackagesSysctlAndServices(unittest.TestCase):
             ],
         )
 
+        # Combination 3b: (False, True) when already disabled & up -> no disable/start mutations
+        runner.calls.clear()
+        runner.set_response(("systemctl", "is-enabled", "wg-quick@wg0"), CommandResult(("systemctl", "is-enabled", "wg-quick@wg0"), 1, "disabled\n"))
+        runner.set_response(("wg", "show", "wg0"), CommandResult(("wg", "show", "wg0"), 0, "interface: wg0\n"))
+        adapter.restore_service_state("wg0", was_enabled=False, was_up=True)
+        self.assertEqual(
+            [c.args for c in runner.calls],
+            [
+                ("systemctl", "is-enabled", "wg-quick@wg0"),
+                ("wg", "show", "wg0"),
+            ],
+        )
+
         # Combination 4: (False, False) when enabled -> disable --now, then verify interface is down
         runner.calls.clear()
         runner.set_response(("systemctl", "is-enabled", "wg-quick@wg0"), CommandResult(("systemctl", "is-enabled", "wg-quick@wg0"), 0, "enabled\n"))
+        runner.set_response(("wg", "show", "wg0"), CommandResult(("wg", "show", "wg0"), 1))
+        runner.set_response(("ip", "link", "show", "wg0"), CommandResult(("ip", "link", "show", "wg0"), 1))
         adapter.restore_service_state("wg0", was_enabled=False, was_up=False)
         self.assertEqual(
             [c.args for c in runner.calls],

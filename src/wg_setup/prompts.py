@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from collections.abc import Callable, Sequence
+from collections.abc import Callable, Collection, Sequence
 from dataclasses import dataclass, field
 from pathlib import Path
 import sys
@@ -121,6 +121,7 @@ class PromptIO:
     stdin_is_tty: bool | None = None
     stdout_is_tty: bool | None = None
     eof_seen: bool = False
+    tracked_secrets: Collection[str] | Callable[[], Collection[str]] | None = None
 
     @classmethod
     def from_context(
@@ -138,7 +139,15 @@ class PromptIO:
             stderr=ctx.stderr,
             stdin_is_tty=stdin_is_tty,
             stdout_is_tty=stdout_is_tty,
+            tracked_secrets=lambda: ctx._tracked_secrets,
         )
+
+    def _resolve_tracked_secrets(self) -> tuple[str, ...]:
+        """Resolve static or dynamically tracked secrets into a tuple."""
+        if self.tracked_secrets is None:
+            return ()
+        raw = self.tracked_secrets() if callable(self.tracked_secrets) else self.tracked_secrets
+        return tuple(raw)
 
     @staticmethod
     def _probe_tty(stream: object) -> bool:
@@ -164,7 +173,10 @@ class PromptIO:
 
     def write_err(self, text: str, *, newline: bool = True) -> None:
         """Mask secrets and emit pure 7-bit ASCII text to stderr only."""
-        masked = _redact_inline_and_tracked(str(text))
+        masked = _redact_inline_and_tracked(
+            str(text),
+            extra_secrets=self._resolve_tracked_secrets(),
+        )
         safe = _to_ascii_7bit(masked, single_line=False)
         self.stderr.write(safe)
         if newline and not safe.endswith("\n"):
@@ -173,6 +185,7 @@ class PromptIO:
 
     def read_line(self, prompt: str = "") -> str | None:
         """Display prompt on stderr and read one line from stdin (None on EOF)."""
+        self.eof_seen = False
         if prompt:
             self.write_err(prompt, newline=False)
         try:
@@ -250,7 +263,7 @@ def _ensure_interactive_context(ctx: ExecutionContext) -> None:
 
 def _cancel_or_raise(io: PromptIO, message: str, *, from_menu: bool) -> None:
     """Emit [INFO] cancellation notice in menu mode, or raise ConflictError in direct mode."""
-    safe = _sanitize_error_message(message)
+    safe = _sanitize_error_message(message, extra_secrets=io._resolve_tracked_secrets())
     if from_menu:
         io.write_err(f"[INFO] {safe}")
         return None
@@ -264,7 +277,11 @@ def _validate_bool_flag(value: object, field_name: str) -> bool:
     return value
 
 
-def format_status_banner(summary: StatusSummary) -> str:
+def format_status_banner(
+    summary: StatusSummary,
+    *,
+    tracked_secrets: Sequence[str] = (),
+) -> str:
     """Render strictly 4 pure 7-bit ASCII lines summarizing host and server status."""
     os_name = _to_ascii_7bit(
         " ".join(part for part in (summary.os_id, summary.os_version) if part),
@@ -278,7 +295,7 @@ def format_status_banner(summary: StatusSummary) -> str:
         mode_parts.append("dry-run")
     line1_raw = f"OS        : {os_name} ({os_support}) | Mode: {', '.join(mode_parts)}"
     line1 = _to_ascii_7bit(
-        _redact_inline_and_tracked(line1_raw),
+        _redact_inline_and_tracked(line1_raw, extra_secrets=tracked_secrets),
         single_line=False,
     ).replace("\n", " ")
 
@@ -293,7 +310,7 @@ def format_status_banner(summary: StatusSummary) -> str:
         runtime_state = f"{up_state}, systemd: {svc_state}"
     line2_raw = f"Interface : {iface} ({cfg_state}, {runtime_state}) | Dir: {cfg_dir}"
     line2 = _to_ascii_7bit(
-        _redact_inline_and_tracked(line2_raw),
+        _redact_inline_and_tracked(line2_raw, extra_secrets=tracked_secrets),
         single_line=False,
     ).replace("\n", " ")
 
@@ -309,17 +326,20 @@ def format_status_banner(summary: StatusSummary) -> str:
         )
     line3_raw = f"Firewall  : {fw_text} | SSH ports: {ssh_text}"
     line3 = _to_ascii_7bit(
-        _redact_inline_and_tracked(line3_raw),
+        _redact_inline_and_tracked(line3_raw, extra_secrets=tracked_secrets),
         single_line=False,
     ).replace("\n", " ")
 
     if summary.config_error is not None:
-        safe_err = _sanitize_error_message(summary.config_error)
+        safe_err = _sanitize_error_message(
+            summary.config_error,
+            extra_secrets=tracked_secrets,
+        )
         line4_raw = f"Peers     : unavailable ({safe_err})"
     else:
         line4_raw = f"Peers     : {summary.managed_peers} managed, {summary.unmanaged_peers} unmanaged"
     line4 = _to_ascii_7bit(
-        _redact_inline_and_tracked(line4_raw),
+        _redact_inline_and_tracked(line4_raw, extra_secrets=tracked_secrets),
         single_line=False,
     ).replace("\n", " ")
 
@@ -328,16 +348,17 @@ def format_status_banner(summary: StatusSummary) -> str:
 
 def _write_banner_box(io: PromptIO, summary: StatusSummary, *, title: str) -> None:
     """Write a +---+ framed 7-bit ASCII header, 4-line status banner, and warnings to stderr."""
+    tracked = io._resolve_tracked_secrets()
     safe_title = _to_ascii_7bit(title, single_line=True)
     inner_width = max(60, len(safe_title))
     bar = "+" + "-" * (inner_width + 2) + "+"
     io.write_err(bar)
     io.write_err(f"| {safe_title.ljust(inner_width)} |")
     io.write_err(bar)
-    io.write_err(format_status_banner(summary))
+    io.write_err(format_status_banner(summary, tracked_secrets=tracked))
     io.write_err(bar)
     for warn in summary.warnings:
-        io.write_err(f"[WARN] {_sanitize_error_message(warn)}")
+        io.write_err(f"[WARN] {_sanitize_error_message(warn, extra_secrets=tracked)}")
 
 
 def confirm_yes_no(
@@ -453,7 +474,9 @@ def _prompt_with_validator(
         try:
             return (True, validator(candidate))
         except (ValidationError, ConflictError) as exc:
-            io.write_err(f"[WARN] {_sanitize_error_message(str(exc))}")
+            io.write_err(
+                f"[WARN] {_sanitize_error_message(str(exc), extra_secrets=io._resolve_tracked_secrets())}"
+            )
 
 
 def _prompt_select_managed_peer(
@@ -926,6 +949,13 @@ def run_interactive_init(
     ctx.emit_implicit_output_only_notice()
 
     auto_install_deps, force_val = _validate_init_overrides(ov)
+    if reinit_from_menu and ov.force is UNSET:
+        force_val = True
+
+    if ctx.is_system_mode and not ctx.dry_run:
+        ctx.system.require_root()
+        ctx.system.require_supported_os()
+        ctx.system.require_tun_device()
 
     config_exists = _inspect_regular_file_state(ctx.config_path)
     if config_exists and not reinit_from_menu and force_val is not True:
@@ -963,27 +993,23 @@ def run_interactive_init(
                     "Missing required command(s) (wg, wg-quick). "
                     "Package installation is disabled in --output-only / non-system --config-dir mode."
                 )
-        else:
-            ctx.system.require_root()
-            ctx.system.require_supported_os()
-            ctx.system.require_tun_device()
-            if missing_wg and not auto_install_deps:
-                install_ok = confirm_yes_no(
-                    io_obj,
-                    "Required package 'wireguard-tools' (wg, wg-quick) is missing. Install via apt-get? [Y/n]: ",
-                    default=True,
-                )
-                if install_ok:
-                    auto_install_deps = True
-                else:
-                    if from_menu:
-                        io_obj.write_err(
-                            "[INFO] Initialization cancelled; 'wireguard-tools' is required."
-                        )
-                        return None
-                    raise WgEnvironmentError(
-                        "Missing required package 'wireguard-tools' (wg, wg-quick)."
+        elif missing_wg and not auto_install_deps:
+            install_ok = confirm_yes_no(
+                io_obj,
+                "Required package 'wireguard-tools' (wg, wg-quick) is missing. Install via apt-get? [Y/n]: ",
+                default=True,
+            )
+            if install_ok:
+                auto_install_deps = True
+            else:
+                if from_menu:
+                    io_obj.write_err(
+                        "[INFO] Initialization cancelled; 'wireguard-tools' is required."
                     )
+                    return None
+                raise WgEnvironmentError(
+                    "Missing required package 'wireguard-tools' (wg, wg-quick)."
+                )
 
     if ctx.is_system_mode:
         ext_nic, nic_warnings = detect_default_interface(ctx.system.runner, fallback_eth0=True)
@@ -1086,7 +1112,9 @@ def run_interactive_init(
 
     try:
         peer_res = run_interactive_peer_add(ctx, io=io_obj, from_menu=True)
-    except BaseException:
+    except (WgRollbackFailedError, KeyboardInterrupt, SystemExit):
+        raise
+    except Exception:
         io_obj.write_err("[INFO] Server initialization remains intact.")
         raise
 
@@ -1110,13 +1138,16 @@ def _validate_peer_add_overrides(
 
     if ov.name is not UNSET:
         validate_peer_name(ov.name)
+    tmode_val: TunnelMode | None = None
     if ov.tunnel_mode is not UNSET and ov.tunnel_mode is not None:
         try:
-            TunnelMode(ov.tunnel_mode)
+            tmode_val = TunnelMode(ov.tunnel_mode)
         except ValueError as exc:
             raise ValidationError("Invalid tunnel mode: expected 'full' or 'split'.") from exc
     if ov.allowed_ips is not UNSET and ov.allowed_ips is not None:
         _normalize_allowed_ips_arg(ov.allowed_ips)
+        if tmode_val == TunnelMode.FULL:
+            raise ValidationError("AllowedIPs cannot be specified when tunnel mode is 'full'.")
     if ov.dns is not UNSET:
         _normalize_dns_arg(ov.dns)
     if ov.keepalive is not UNSET and ov.keepalive is not None:
@@ -1294,7 +1325,9 @@ def _prompt_onetime_output_path(
             try:
                 _validate_output_target_with_state(cand, config_dir=ctx.config_dir, force=True)
             except (ValidationError, ConflictError):
-                io.write_err(f"[WARN] {_sanitize_error_message(str(exc))}")
+                io.write_err(
+                    f"[WARN] {_sanitize_error_message(str(exc), extra_secrets=io._resolve_tracked_secrets())}"
+                )
                 continue
             overwrite = confirm_yes_no(
                 io,
@@ -1307,7 +1340,9 @@ def _prompt_onetime_output_path(
             if overwrite:
                 return (True, cand, True)
         except ValidationError as exc:
-            io.write_err(f"[WARN] {_sanitize_error_message(str(exc))}")
+            io.write_err(
+                f"[WARN] {_sanitize_error_message(str(exc), extra_secrets=io._resolve_tracked_secrets())}"
+            )
 
 
 def _resolve_missing_qrencode_for_saved_qr(
@@ -1479,6 +1514,7 @@ def _collect_peer_delivery(
     io: PromptIO,
     ov: PeerAddOverrides,
     *,
+    default_store_client_key: bool = True,
     qrencode_installed: bool,
     auto_install_deps: bool,
     force: bool,
@@ -1488,19 +1524,25 @@ def _collect_peer_delivery(
     explicit_out = None if ov.output_path is UNSET else ov.output_path
     explicit_qr = ov.qr is True
     explicit_stdout = ov.print_stdout is True
+    has_explicit_delivery = explicit_qr or (explicit_out is not None) or explicit_stdout
+    inferred_onetime = (
+        (ov.store_client_key is UNSET or ov.store_client_key is None)
+        and (not default_store_client_key)
+        and has_explicit_delivery
+    )
 
-    if ov.store_client_key is False:
+    if ov.store_client_key is False or inferred_onetime:
         store_key: bool | None = False
         io.write_err(
             "[WARN] Client PrivateKey will NOT be saved on the server. "
             "Save or scan it now; it cannot be recovered later."
         )
-        if explicit_qr or explicit_out is not None or explicit_stdout:
+        if has_explicit_delivery:
             qr = explicit_qr
             out_path = explicit_out
             print_stdout = explicit_stdout
             if qr and not qrencode_installed and not ctx.dry_run:
-                if ctx.output_only:
+                if ctx.output_only and auto_install_deps:
                     raise WgEnvironmentError(
                         "Missing required command 'qrencode'. "
                         "Package installation is disabled in --output-only / non-system --config-dir mode."
@@ -1517,7 +1559,7 @@ def _collect_peer_delivery(
                     )
                     if not ok:
                         return (False, store_key, out_path, False, print_stdout, auto_install_deps, force)
-                    if alt_out is not None and out_path is None:
+                    if alt_out is not None:
                         out_path = alt_out
                     if alt_stdout:
                         print_stdout = True
@@ -1545,7 +1587,7 @@ def _collect_peer_delivery(
                 _cancel_or_raise(io, "Peer creation cancelled by user.", from_menu=from_menu)
                 return (False, store_key, explicit_out, False, explicit_stdout, auto_install_deps, force)
         if qr and not qrencode_installed and not ctx.dry_run:
-            if explicit_qr and ctx.output_only:
+            if explicit_qr and ctx.output_only and auto_install_deps:
                 raise WgEnvironmentError(
                     "Missing required command 'qrencode'. "
                     "Package installation is disabled in --output-only / non-system --config-dir mode."
@@ -1557,11 +1599,11 @@ def _collect_peer_delivery(
                 return (False, store_key, explicit_out, False, explicit_stdout, auto_install_deps, force)
         return (True, store_key, explicit_out, qr, explicit_stdout, auto_install_deps, force)
 
-    # ov.store_client_key is UNSET or None
+    # ov.store_client_key is UNSET or None (and default_store_client_key is True or no explicit delivery)
     if explicit_qr:
         qr = True
         if not qrencode_installed and not ctx.dry_run:
-            if ctx.output_only:
+            if ctx.output_only and auto_install_deps:
                 raise WgEnvironmentError(
                     "Missing required command 'qrencode'. "
                     "Package installation is disabled in --output-only / non-system --config-dir mode."
@@ -1642,6 +1684,13 @@ def run_interactive_peer_add(
     auto_install_deps, force_val, qr_format_val = _validate_peer_add_overrides(ctx, ov)
 
     server, _ = _load_managed_peers(ctx)
+    if (
+        (ov.tunnel_mode is UNSET or ov.tunnel_mode is None)
+        and TunnelMode(server.metadata.tunnel_mode) == TunnelMode.FULL
+        and ov.allowed_ips is not UNSET
+        and ov.allowed_ips is not None
+    ):
+        raise ValidationError("AllowedIPs cannot be specified when tunnel mode is 'full'.")
     if server.metadata.endpoint == "":
         raise ConflictError("Server endpoint is missing in WG_SETUP_ENDPOINT metadata.")
     try:
@@ -1691,6 +1740,7 @@ def run_interactive_peer_add(
             ctx,
             io_obj,
             ov,
+            default_store_client_key=server.metadata.store_client_key,
             qrencode_installed=qrencode_installed,
             auto_install_deps=auto_install_deps,
             force=force_val,

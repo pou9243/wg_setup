@@ -199,6 +199,26 @@ class TestWgKeyGenerationAndValidation(unittest.TestCase):
         self.assertNotIn(secret_leak, str(bad_ctx.exception))
         self.assertIsNone(bad_ctx.exception.__cause__)
 
+        # Non-zero CommandResult even if runner returns without raising raises ExecutionError.
+        class NonRaisingFailRunner(MockRunner):
+            def run(
+                self,
+                args: Sequence[str],
+                *,
+                input_text: str | None = None,
+                check: bool = True,
+                env: Mapping[str, str] | None = None,
+                redact_input: bool = False,
+                stream_to_stderr: object | None = None,
+            ) -> CommandResult:
+                return CommandResult(args=tuple(args), returncode=1, stdout="", stderr=secret_leak)
+
+        nonraising_runner = NonRaisingFailRunner()
+        with self.assertRaises(ExecutionError) as nz_priv_ctx:
+            generate_private_key(nonraising_runner)
+        self.assertNotIn(secret_leak, str(nz_priv_ctx.exception))
+        self.assertIsNone(nz_priv_ctx.exception.__cause__)
+
     def test_derive_public_key_validation_execution_and_secret_safety(self) -> None:
         priv = _make_wg_key(b"\x22")
         pub = _make_wg_key(b"\x33")
@@ -271,6 +291,32 @@ class TestWgKeyGenerationAndValidation(unittest.TestCase):
         self.assertNotIn(bad_psk, str(ctx.exception))
         self.assertIsNone(ctx.exception.__cause__)
 
+        runner_exec = MockRunner(
+            responses={("wg", "genpsk"): ExecutionError(f"boom {bad_psk}")}
+        )
+        with self.assertRaises(ExecutionError) as exec_ctx:
+            generate_preshared_key(runner_exec)
+        self.assertNotIn(bad_psk, str(exec_ctx.exception))
+        self.assertIsNone(exec_ctx.exception.__cause__)
+
+        class NonRaisingPskFailRunner(MockRunner):
+            def run(
+                self,
+                args: Sequence[str],
+                *,
+                input_text: str | None = None,
+                check: bool = True,
+                env: Mapping[str, str] | None = None,
+                redact_input: bool = False,
+                stream_to_stderr: object | None = None,
+            ) -> CommandResult:
+                return CommandResult(args=tuple(args), returncode=1, stdout="", stderr=bad_psk)
+
+        with self.assertRaises(ExecutionError) as nz_ctx:
+            generate_preshared_key(NonRaisingPskFailRunner())
+        self.assertNotIn(bad_psk, str(nz_ctx.exception))
+        self.assertIsNone(nz_ctx.exception.__cause__)
+
 
 class TestEnsureSecureDir(unittest.TestCase):
     def test_creates_nested_0700_dirs_and_preserves_existing_parent_mode(self) -> None:
@@ -335,6 +381,15 @@ class TestEnsureSecureDir(unittest.TestCase):
                 with self.assertRaises(ValidationError) as ctx:
                     ensure_secure_dir(bad_path)
                 self.assertEqual(ctx.exception.exit_code, ExitCode.USAGE_ERROR)
+
+            # Even when real_dir/nested pre-exists, anchor checks reject intermediate symlink link_dir.
+            preexisting_nested = real_dir / "nested"
+            preexisting_nested.mkdir(mode=0o755)
+            os.chmod(preexisting_nested, 0o755)
+            with self.assertRaises(ValidationError) as anchor_ctx:
+                ensure_secure_dir(link_dir / "nested", anchor=root)
+            self.assertEqual(anchor_ctx.exception.exit_code, ExitCode.USAGE_ERROR)
+            self.assertEqual(stat.S_IMODE(preexisting_nested.stat().st_mode), 0o755)
 
     def test_detects_toctou_inode_mismatch(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
@@ -459,6 +514,21 @@ class TestValidateOutputTarget(unittest.TestCase):
                     validate_output_target(invaded, config_dir=cfg, force=True)
                 self.assertEqual(ctx.exception.exit_code, ExitCode.CONFLICT_ERROR)
 
+            # Existing config_dir directory itself is rejected as non-regular (Exit 2).
+            with self.assertRaises(ValidationError) as dir_ctx:
+                validate_output_target(cfg_dir, config_dir=cfg_dir, force=True)
+            self.assertEqual(dir_ctx.exception.exit_code, ExitCode.USAGE_ERROR)
+
+            # On lstat ExecutionError (e.g. EACCES), config_dir containment check still runs -> Exit 4 inside, Exit 1 outside.
+            with mock.patch("wg_setup.crypto.os.lstat", side_effect=OSError(errno.EACCES, "denied")):
+                with self.assertRaises(ConflictError) as inside_ctx:
+                    validate_output_target(cfg_dir / "wg0.conf", config_dir=cfg_dir, force=True)
+                self.assertEqual(inside_ctx.exception.exit_code, ExitCode.CONFLICT_ERROR)
+
+                with self.assertRaises(ExecutionError) as outside_ctx:
+                    validate_output_target(root / "out" / "client.conf", config_dir=cfg_dir, force=True)
+                self.assertEqual(outside_ctx.exception.exit_code, ExitCode.RUNTIME_ERROR)
+
 
 class TestAtomicWriteSecureFile(unittest.TestCase):
     def test_external_write_sets_0600_no_o_trunc_and_fchmod_before_truncate(self) -> None:
@@ -554,6 +624,42 @@ class TestAtomicWriteSecureFile(unittest.TestCase):
 
             self.assertEqual(target.read_text(encoding="utf-8"), "keep-me")
 
+            # TOCTOU: os.open returning ENXIO/ELOOP/EISDIR after lstat succeeded as regular file -> Exit 2.
+            for err_no in (errno.ENXIO, errno.ELOOP, errno.EISDIR):
+                with self.subTest(err_no=err_no):
+                    with mock.patch("wg_setup.crypto.os.open", side_effect=OSError(err_no, "toctou")):
+                        with self.assertRaises(ValidationError) as toctou_ctx:
+                            atomic_write_secure_file(target, "overwrite", force=True)
+                        self.assertEqual(toctou_ctx.exception.exit_code, ExitCode.USAGE_ERROR)
+            self.assertEqual(target.read_text(encoding="utf-8"), "keep-me")
+
+    def test_partial_and_zero_os_write_loop(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            target = root / "chunked.conf"
+            real_write = os.write
+            write_sizes: list[int] = []
+
+            def partial_write(fd: int, data: bytes | memoryview) -> int:
+                chunk = bytes(data[:3])
+                n = real_write(fd, chunk)
+                write_sizes.append(n)
+                return n
+
+            payload = "0123456789abcdef"
+            with mock.patch("wg_setup.crypto.os.write", side_effect=partial_write):
+                atomic_write_secure_file(target, payload)
+            self.assertEqual(target.read_text(encoding="utf-8"), payload)
+            self.assertGreater(len(write_sizes), 1)
+            self.assertEqual(sum(write_sizes), len(payload.encode("utf-8")))
+
+            zero_target = root / "zero.conf"
+            with mock.patch("wg_setup.crypto.os.write", return_value=0):
+                with self.assertRaises(ExecutionError) as zero_ctx:
+                    atomic_write_secure_file(zero_target, payload)
+                self.assertEqual(zero_ctx.exception.exit_code, ExitCode.RUNTIME_ERROR)
+            self.assertFalse(zero_target.exists())
+
     def test_new_file_write_failure_unlinks_incomplete_file_and_blocks_unsafe_targets(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
@@ -621,6 +727,20 @@ class TestAtomicWriteSecureFile(unittest.TestCase):
             self.assertEqual(managed_target.read_text(encoding="utf-8"), "v2")
             self.assertEqual(list((cfg_dir / "clients").iterdir()), [managed_target])
 
+            # If os.write fails with ENOSPC during allow_overwrite=True, ExecutionError is raised and zero .tmp remain.
+            with mock.patch("wg_setup.crypto.os.write", side_effect=OSError(errno.ENOSPC, "No space")):
+                with self.assertRaises(ExecutionError) as enospc_ctx:
+                    atomic_write_secure_file(
+                        managed_target,
+                        "v3",
+                        allow_overwrite=True,
+                        config_dir=cfg_dir,
+                        check_managed_dir=True,
+                    )
+                self.assertEqual(enospc_ctx.exception.exit_code, ExitCode.RUNTIME_ERROR)
+            self.assertEqual(managed_target.read_text(encoding="utf-8"), "v2")
+            self.assertEqual(list((cfg_dir / "clients").iterdir()), [managed_target])
+
             # check_managed_dir=True rejects equal path or outside config_dir or symlink escape.
             outside_dir = root / "outside"
             outside_dir.mkdir()
@@ -642,6 +762,37 @@ class TestAtomicWriteSecureFile(unittest.TestCase):
                         check_managed_dir=True,
                     )
                 self.assertEqual(ctx.exception.exit_code, ExitCode.CONFLICT_ERROR)
+
+            # cfg_link -> outside_dir with outside_dir/clients pre-existing is rejected with ValidationError (Exit 2).
+            (outside_dir / "clients").mkdir()
+            cfg_link = root / "cfg_link"
+            cfg_link.symlink_to(outside_dir)
+            with self.assertRaises(ValidationError) as cfg_link_ctx:
+                atomic_write_secure_file(
+                    cfg_link / "clients" / "alice.conf",
+                    "secret",
+                    allow_overwrite=True,
+                    config_dir=cfg_link,
+                    check_managed_dir=True,
+                )
+            self.assertEqual(cfg_link_ctx.exception.exit_code, ExitCode.USAGE_ERROR)
+            self.assertFalse((outside_dir / "clients" / "alice.conf").exists())
+
+            # Symlink intermediate inside config_dir with pre-existing target dir is also rejected (Exit 2).
+            internal_real = cfg_dir / "real_sub"
+            (internal_real / "nested").mkdir(parents=True)
+            internal_link = cfg_dir / "link_sub"
+            internal_link.symlink_to(internal_real)
+            with self.assertRaises(ValidationError) as int_ctx:
+                atomic_write_secure_file(
+                    internal_link / "nested" / "alice.conf",
+                    "secret",
+                    allow_overwrite=True,
+                    config_dir=cfg_dir,
+                    check_managed_dir=True,
+                )
+            self.assertEqual(int_ctx.exception.exit_code, ExitCode.USAGE_ERROR)
+            self.assertFalse((internal_real / "nested" / "alice.conf").exists())
 
 
 class TestReadTempAndCopySecureFiles(unittest.TestCase):
@@ -732,6 +883,15 @@ class TestReadTempAndCopySecureFiles(unittest.TestCase):
                     raise KeyboardInterrupt()
             assert seen_p3 is not None
             self.assertFalse(seen_p3.exists())
+
+            # ENOSPC during create_temp_secure_file raises ExecutionError and leaves zero .tmp files.
+            temp_dir = Path(tmp) / "enospc_temp"
+            temp_dir.mkdir(mode=0o700)
+            with mock.patch("wg_setup.crypto.os.write", side_effect=OSError(errno.ENOSPC, "No space")):
+                with self.assertRaises(ExecutionError) as tmp_err:
+                    create_temp_secure_file(temp_dir, "sync", "secret-data")
+                self.assertEqual(tmp_err.exception.exit_code, ExitCode.RUNTIME_ERROR)
+            self.assertEqual(list(temp_dir.iterdir()), [])
 
     def test_secure_copy_file(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
@@ -843,6 +1003,42 @@ class TestSnapshotRestoreAndArchive(unittest.TestCase):
             self.assertFalse((cfg_dir / "clients" / "alice.conf").exists())
             self.assertFalse((cfg_dir / "clients").exists())
 
+    def test_snapshot_and_restore_empty_clients_and_invalid_dirs(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            cfg_dir = root / "cfg"
+            ensure_secure_dir(cfg_dir)
+            ensure_secure_dir(cfg_dir / "clients")
+            atomic_write_secure_file(cfg_dir / "wg0.conf", "srv", allow_overwrite=True)
+
+            # snapshot_config_dir rejects dst_dir == config_dir or config_dir/clients.
+            for bad_dst in (cfg_dir, cfg_dir / "clients"):
+                with self.assertRaises(ConflictError) as dst_ctx:
+                    snapshot_config_dir(cfg_dir, bad_dst, "wg0")
+                self.assertEqual(dst_ctx.exception.exit_code, ExitCode.CONFLICT_ERROR)
+
+            snap_dir = root / "snap_empty_clients"
+            snapshot_config_dir(cfg_dir, snap_dir, "wg0")
+            self.assertTrue((snap_dir / "clients").is_dir())
+
+            # Add client and then restore -> empty clients/ preserved without alice.conf.
+            atomic_write_secure_file(cfg_dir / "clients" / "alice.conf", "cli", allow_overwrite=True)
+            restore_config_snapshot(snap_dir, cfg_dir, "wg0")
+            self.assertTrue((cfg_dir / "clients").is_dir())
+            self.assertEqual(stat.S_IMODE((cfg_dir / "clients").stat().st_mode), 0o700)
+            self.assertEqual(list((cfg_dir / "clients").iterdir()), [])
+
+            # Delete clients/ and restore -> deleted empty clients/ is recreated.
+            (cfg_dir / "clients").rmdir()
+            self.assertFalse((cfg_dir / "clients").exists())
+            restore_config_snapshot(snap_dir, cfg_dir, "wg0")
+            self.assertTrue((cfg_dir / "clients").is_dir())
+            self.assertEqual(stat.S_IMODE((cfg_dir / "clients").stat().st_mode), 0o700)
+
+            # Missing snapshot_dir raises ExecutionError.
+            with self.assertRaises(ExecutionError):
+                restore_config_snapshot(root / "nonexistent_snap", cfg_dir, "wg0")
+
     def test_snapshot_rejects_symlinks_and_archive_handles_collisions(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
@@ -931,6 +1127,20 @@ class TestRedactConfigText(unittest.TestCase):
             f"PrivateKey = <MASKED>\r\nPublicKey = {pub}\r\nPresharedKey = {DRY_RUN_KEY_PLACEHOLDER}\r\n",
         )
         self.assertEqual(redact_config_text(""), "")
+
+        # Unicode/vertical line separators (\u2028, \u2029, \x85, \x0b, \x0c) must not split lines and leak suffixes.
+        self.assertEqual(
+            redact_config_text("PrivateKey = secret\u2028leaked\n"),
+            f"PrivateKey = {REDACTED_VALUE}\n",
+        )
+        self.assertEqual(
+            redact_config_text("PresharedKey = a\x0bb\n"),
+            f"PresharedKey = {REDACTED_VALUE}\n",
+        )
+        self.assertEqual(
+            redact_config_text("PrivateKey = a\u2029b\x85c\x0cd\r\n"),
+            f"PrivateKey = {REDACTED_VALUE}\r\n",
+        )
 
 
 if __name__ == "__main__":

@@ -64,6 +64,8 @@ _IPTABLES_ACTIVE_RE = re.compile(
 _UFW_IPV6_LINE_RE = re.compile(
     r"^(\s*IPV6\s*=\s*)([^#\r\n]*?)(\s*(?:#.*)?)$"
 )
+_UFW_VERSION_RE = re.compile(r"\bufw\s+([0-9]+(?:\.[0-9]+)+)", re.IGNORECASE)
+_UFW_MIN_VERSION = (0, 36)
 _NFT_ALLOWED_FAMILIES = frozenset({"inet", "ip", "ip6"})
 _NFT_ALLOWED_HOOKS = frozenset({"input", "forward"})
 
@@ -81,6 +83,7 @@ class FirewallState:
     ufw_active: bool = False
     nft_service_active: bool = False
     nft_service_enabled: bool = False
+    ufw_version: tuple[int, ...] | None = None
     warnings: list[str] = field(default_factory=list)
 
 
@@ -98,6 +101,7 @@ class FirewallPlan:
     ipv6_enabled: bool
     commands_preview: list[str] = field(default_factory=list)
     warnings: list[str] = field(default_factory=list)
+    ufw_version: tuple[int, ...] | None = None
 
 
 @dataclass(frozen=True)
@@ -145,6 +149,23 @@ def _is_nft_service_enabled(
     return state not in {"disabled", "masked", "masked-runtime", "not-found"}
 
 
+def _parse_ufw_version(stdout: str) -> tuple[int, ...] | None:
+    """Parse 'ufw --version' stdout into a comparable integer tuple."""
+    match = _UFW_VERSION_RE.search(stdout)
+    if match is None:
+        return None
+    return tuple(int(part) for part in match.group(1).split("."))
+
+
+def _ensure_ufw_supported_version(version: tuple[int, ...] | None) -> None:
+    """Raise WgEnvironmentError if a detected UFW version is older than 0.36."""
+    if version is not None and version < _UFW_MIN_VERSION:
+        ver_str = ".".join(str(part) for part in version)
+        raise WgEnvironmentError(
+            f"Unsupported UFW version {ver_str}; UFW >= 0.36 is required."
+        )
+
+
 def _check_iptables_active(
     system: SystemAdapter,
     binary: str,
@@ -152,7 +173,12 @@ def _check_iptables_active(
 ) -> bool:
     """Probe iptables/ip6tables -S for DROP/REJECT policies or explicit -A rules."""
     res = _run_probe(system, [binary, "-S"], warnings)
-    if res is None or res.returncode != 0:
+    if res is None:
+        return False
+    if res.returncode != 0:
+        warnings.append(
+            f"Firewall probe '{binary} -S' exited with status {res.returncode}."
+        )
         return False
     return _IPTABLES_ACTIVE_RE.search(res.stdout) is not None
 
@@ -170,10 +196,27 @@ def detect_firewall_state(system: SystemAdapter) -> FirewallState:
     ipv6_kernel_available = system.is_ipv6_kernel_available()
 
     ufw_active = False
+    ufw_version: tuple[int, ...] | None = None
     if has_ufw:
         ufw_res = _run_probe(system, ["ufw", "status"], warnings)
-        if ufw_res is not None and ufw_res.returncode == 0:
-            ufw_active = _UFW_ACTIVE_RE.search(ufw_res.stdout) is not None
+        if ufw_res is not None:
+            if ufw_res.returncode != 0:
+                warnings.append(
+                    f"Firewall probe 'ufw status' exited with status {ufw_res.returncode}."
+                )
+            else:
+                ufw_active = _UFW_ACTIVE_RE.search(ufw_res.stdout) is not None
+
+        ver_res = _run_probe(system, ["ufw", "--version"], warnings)
+        if ver_res is not None:
+            if ver_res.returncode != 0:
+                warnings.append(
+                    f"Firewall probe 'ufw --version' exited with status {ver_res.returncode}."
+                )
+            else:
+                ufw_version = _parse_ufw_version(ver_res.stdout)
+                if ufw_version is None:
+                    warnings.append("Unable to parse 'ufw --version' output.")
 
     nft_service_active = False
     nft_service_enabled = False
@@ -189,8 +232,13 @@ def detect_firewall_state(system: SystemAdapter) -> FirewallState:
 
         if not ufw_active and not nft_service_active:
             nft_res = _run_probe(system, ["nft", "list", "ruleset"], warnings)
-            if nft_res is not None and nft_res.returncode == 0:
-                nft_ruleset_active = _NFT_CHAIN_OR_POLICY_RE.search(nft_res.stdout) is not None
+            if nft_res is not None:
+                if nft_res.returncode != 0:
+                    warnings.append(
+                        f"Firewall probe 'nft list ruleset' exited with status {nft_res.returncode}."
+                    )
+                else:
+                    nft_ruleset_active = _NFT_CHAIN_OR_POLICY_RE.search(nft_res.stdout) is not None
 
     nft_active = nft_service_active or nft_ruleset_active
 
@@ -219,6 +267,7 @@ def detect_firewall_state(system: SystemAdapter) -> FirewallState:
         ufw_active=ufw_active,
         nft_service_active=nft_service_active,
         nft_service_enabled=nft_service_enabled,
+        ufw_version=ufw_version,
         warnings=warnings,
     )
 
@@ -830,6 +879,9 @@ class FirewallManager:
                 "SSH lockout. Specify --ssh-port explicitly."
             )
 
+        if target_backend == FirewallBackend.UFW:
+            _ensure_ufw_supported_version(state.ufw_version)
+
         if ipv6_enabled and target_backend == FirewallBackend.IPTABLES and not state.has_ip6tables:
             warnings.append(
                 "IPv6 is enabled, but 'ip6tables' was not found; skipping IPv6 iptables rules."
@@ -856,6 +908,7 @@ class FirewallManager:
             ipv6_enabled=ipv6_enabled,
             commands_preview=preview,
             warnings=warnings,
+            ufw_version=state.ufw_version if target_backend == FirewallBackend.UFW else None,
         )
 
     @staticmethod
@@ -1082,6 +1135,13 @@ class FirewallManager:
             "ufw_default.conf",
             default_mode=0o644,
         )
+        if plan.ufw_version is not None:
+            _ensure_ufw_supported_version(plan.ufw_version)
+        else:
+            ver_res = system.runner.run(["ufw", "--version"], check=False, env=_LC_ALL_C)
+            if ver_res.returncode == 0:
+                _ensure_ufw_supported_version(_parse_ufw_version(ver_res.stdout))
+
         ipv6_kernel_available = system.is_ipv6_kernel_available()
 
         def _rollback() -> None:
@@ -1482,6 +1542,8 @@ class FirewallManager:
                 check_managed_dir=True,
             )
 
+        persisted_rules = False
+
         def _rollback() -> None:
             errors: list[str] = []
             try:
@@ -1507,15 +1569,19 @@ class FirewallManager:
                 except BaseException as exc:
                     errors.append(str(exc))
 
-            if system.command_exists("netfilter-persistent"):
+            if persisted_rules and system.command_exists("netfilter-persistent"):
                 try:
                     system.runner.run(
                         ["netfilter-persistent", "save"],
                         check=True,
                         env=_LC_ALL_C,
                     )
-                except BaseException as exc:
-                    errors.append(str(exc))
+                except (WgEnvironmentError, ExecutionError) as exc:
+                    _write_warn(
+                        stderr,
+                        f"netfilter-persistent save failed during rollback ({exc}); live "
+                        "iptables rules were restored, but saved rules on disk may be stale.",
+                    )
 
             if errors:
                 raise ExecutionError(
@@ -1531,6 +1597,7 @@ class FirewallManager:
         )
 
         def _mutate() -> None:
+            nonlocal persisted_rules
             targets: list[tuple[str, str]] = [("iptables", "icmp")]
             if use_ip6:
                 targets.append(("ip6tables", "ipv6-icmp"))
@@ -1656,11 +1723,12 @@ class FirewallManager:
                         check=True,
                         env=_LC_ALL_C,
                     )
-                except WgEnvironmentError as exc:
+                    persisted_rules = True
+                except (WgEnvironmentError, ExecutionError) as exc:
                     _write_warn(
                         stderr,
-                        f"netfilter-persistent save unavailable ({exc}); iptables rules may not "
-                        "persist across reboot.",
+                        f"netfilter-persistent save failed ({exc}); iptables rules are active in "
+                        "memory only and may not persist across reboot.",
                     )
             else:
                 _write_warn(

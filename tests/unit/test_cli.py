@@ -34,6 +34,7 @@ from wg_setup.models import (  # noqa: E402
 )
 from wg_setup.service import (  # noqa: E402
     ExecutionContext,
+    UNSET,
     WgInterruptedError,
     WgRollbackFailedError,
     WgRollbackSucceededError,
@@ -599,6 +600,315 @@ class TestModuleSubprocessExecution(unittest.TestCase):
             self.assertEqual(qr_blocked.returncode, int(ExitCode.USAGE_ERROR))
             self.assertEqual(qr_blocked.stdout, "")
             self.assertIn("[ERR]", qr_blocked.stderr)
+
+
+class TestM12CliAuditRegressions(unittest.TestCase):
+    def test_m12_p2_33_global_flag_invariance_across_init_and_all_peer_subcommands(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            cfg = str(Path(tmp) / "inv-wg")
+            parser = build_parser(stdout=EncodedStringIO(), stderr=EncodedStringIO())
+            global_flags = [
+                "--non-interactive",
+                "--dry-run",
+                "--output-only",
+                "--config-dir",
+                cfg,
+                "--interface",
+                "wg2",
+            ]
+            subcommands = (
+                ["init", "--endpoint", "vpn.example.com"],
+                ["peer", "add", "alice"],
+                ["peer", "remove", "alice", "--yes"],
+                ["peer", "list"],
+                ["peer", "show", "alice"],
+                ["peer", "qr", "alice"],
+            )
+            for sub in subcommands:
+                ns_before = parser.parse_args([*global_flags, *sub])
+                ns_after = parser.parse_args([*sub, *global_flags])
+                for ns in (ns_before, ns_after):
+                    self.assertTrue(ns.non_interactive)
+                    self.assertTrue(ns.dry_run)
+                    self.assertTrue(ns.output_only)
+                    self.assertEqual(ns.config_dir, cfg)
+                    self.assertEqual(ns.interface, "wg2")
+                self.assertEqual(ns_before.command, ns_after.command)
+                self.assertEqual(
+                    getattr(ns_before, "peer_action", None),
+                    getattr(ns_after, "peer_action", None),
+                )
+
+    def test_m12_p2_33_normalized_option_and_override_payloads_and_print_stdout_rejection(
+        self,
+    ) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            runner = make_standard_runner()
+            sys_adapter = make_system_adapter(root, runner, is_root=True)
+            cfg = str(root / "cfg")
+
+            # 1) Parser rejects --print-stdout (Exit 2).
+            err_ps = EncodedStringIO()
+            rc_ps = main(
+                ["peer", "add", "alice", "--non-interactive", "--print-stdout"],
+                stdout=EncodedStringIO(),
+                stderr=err_ps,
+            )
+            self.assertEqual(rc_ps, int(ExitCode.USAGE_ERROR))
+            self.assertIn("[ERR]", err_ps.getvalue())
+
+            # 2) Non-interactive init captures normalized types: int port/keepalive, tuple[int] ssh_ports,
+            #    None for --dns NONE, list[str] allowed_ips, canonical IPv6 endpoint.
+            with mock.patch("wg_setup.cli.run_init") as m_init:
+                rc = main(
+                    [
+                        "init",
+                        "--non-interactive",
+                        "--endpoint",
+                        "2001:0db8::1",
+                        "--port",
+                        "51821",
+                        "--subnet",
+                        "10.10.0.0/24",
+                        "--enable-ipv6",
+                        "--ipv6-subnet",
+                        "fd42:0042::/64",
+                        "--tunnel-mode",
+                        "split",
+                        "--allowed-ips",
+                        "192.168.1.0/24,172.16.0.0/16",
+                        "--dns",
+                        "NONE",
+                        "--keepalive",
+                        "15",
+                        "--ssh-port",
+                        "2222,22",
+                        "--ssh-port",
+                        "2200",
+                    ],
+                    system=sys_adapter,
+                    stdin=EncodedStringIO("", is_tty=False),
+                    stdout=EncodedStringIO(),
+                    stderr=EncodedStringIO(),
+                )
+            self.assertEqual(rc, 0)
+            init_opts = m_init.call_args[0][1]
+            self.assertEqual(init_opts.endpoint, "2001:db8::1")
+            self.assertIs(type(init_opts.port), int)
+            self.assertEqual(init_opts.port, 51821)
+            self.assertIs(type(init_opts.keepalive), int)
+            self.assertEqual(init_opts.keepalive, 15)
+            self.assertEqual(init_opts.ssh_ports, (22, 2200, 2222))
+            self.assertTrue(all(type(p) is int for p in init_opts.ssh_ports))
+            self.assertIsNone(init_opts.dns)
+            self.assertEqual(init_opts.allowed_ips, ["192.168.1.0/24", "172.16.0.0/16"])
+            self.assertEqual(init_opts.ipv6_subnet, "fd42:42::/64")
+
+            # Non-interactive init with omitted --dns passes UNSET.
+            with mock.patch("wg_setup.cli.run_init") as m_init_omitted:
+                rc2 = main(
+                    ["init", "--non-interactive", "--endpoint", "203.0.113.10"],
+                    system=sys_adapter,
+                    stdin=EncodedStringIO("", is_tty=False),
+                    stdout=EncodedStringIO(),
+                    stderr=EncodedStringIO(),
+                )
+            self.assertEqual(rc2, 0)
+            self.assertIs(m_init_omitted.call_args[0][1].dns, UNSET)
+
+            # 3) Interactive init preserves UNSET on omitted flags and passes normalized types for specified flags.
+            with mock.patch("wg_setup.cli.run_interactive_init") as m_int_init:
+                rc3 = main(
+                    [
+                        "init",
+                        "--port",
+                        "51822",
+                        "--keepalive",
+                        "0",
+                        "--ssh-port",
+                        "22,2222",
+                        "--dns",
+                        "1.1.1.1,9.9.9.9",
+                    ],
+                    system=sys_adapter,
+                    stdin=EncodedStringIO("", is_tty=True),
+                    stdout=EncodedStringIO(is_tty=True),
+                    stderr=EncodedStringIO(is_tty=True),
+                )
+            self.assertEqual(rc3, 0)
+            init_ov = m_int_init.call_args.kwargs["overrides"]
+            self.assertIs(type(init_ov.port), int)
+            self.assertEqual(init_ov.port, 51822)
+            self.assertIs(type(init_ov.keepalive), int)
+            self.assertEqual(init_ov.keepalive, 0)
+            self.assertEqual(init_ov.ssh_ports, (22, 2222))
+            self.assertEqual(init_ov.dns, ["1.1.1.1", "9.9.9.9"])
+            self.assertIs(init_ov.endpoint, UNSET)
+            self.assertIs(init_ov.tunnel_mode, UNSET)
+            self.assertIs(init_ov.enable_ipv6, UNSET)
+            self.assertIs(init_ov.use_psk, UNSET)
+
+            # 4) Non-interactive & interactive peer add payloads.
+            with mock.patch("wg_setup.cli.run_peer_add") as m_pa:
+                rc4 = main(
+                    [
+                        "peer",
+                        "add",
+                        "alice",
+                        "--non-interactive",
+                        "--config-dir",
+                        cfg,
+                        "--tunnel-mode",
+                        "split",
+                        "--allowed-ips",
+                        "192.168.50.0/24",
+                        "--dns",
+                        "NONE",
+                        "--keepalive",
+                        "30",
+                    ],
+                    system=sys_adapter,
+                    stdin=EncodedStringIO("", is_tty=False),
+                    stdout=EncodedStringIO(),
+                    stderr=EncodedStringIO(),
+                )
+            self.assertEqual(rc4, 0)
+            pa_opts = m_pa.call_args[0][1]
+            self.assertIs(type(pa_opts.keepalive), int)
+            self.assertEqual(pa_opts.keepalive, 30)
+            self.assertIsNone(pa_opts.dns)
+            self.assertEqual(pa_opts.allowed_ips, ["192.168.50.0/24"])
+            self.assertIs(pa_opts.print_stdout, False)
+
+            with mock.patch("wg_setup.cli.run_interactive_peer_add") as m_int_pa:
+                rc5 = main(
+                    ["peer", "add", "bob", "--config-dir", cfg, "--dns", "NONE", "--keepalive", "12"],
+                    system=sys_adapter,
+                    stdin=EncodedStringIO("", is_tty=True),
+                    stdout=EncodedStringIO(is_tty=True),
+                    stderr=EncodedStringIO(is_tty=True),
+                )
+            self.assertEqual(rc5, 0)
+            pa_ov = m_int_pa.call_args.kwargs["overrides"]
+            self.assertIs(pa_ov.tunnel_mode, UNSET)
+            self.assertIs(pa_ov.allowed_ips, UNSET)
+            self.assertIsNone(pa_ov.dns)
+            self.assertIs(type(pa_ov.keepalive), int)
+            self.assertEqual(pa_ov.keepalive, 12)
+            self.assertIs(pa_ov.qr, UNSET)
+
+            with mock.patch("wg_setup.cli.run_interactive_peer_add") as m_int_pa_omitted:
+                rc6 = main(
+                    ["peer", "add", "--config-dir", cfg],
+                    system=sys_adapter,
+                    stdin=EncodedStringIO("", is_tty=True),
+                    stdout=EncodedStringIO(is_tty=True),
+                    stderr=EncodedStringIO(is_tty=True),
+                )
+            self.assertEqual(rc6, 0)
+            pa_ov2 = m_int_pa_omitted.call_args.kwargs["overrides"]
+            self.assertIs(pa_ov2.name, UNSET)
+            self.assertIs(pa_ov2.dns, UNSET)
+            self.assertIs(pa_ov2.keepalive, UNSET)
+
+    def test_m12_p2_33_non_ascii_digits_trailing_newlines_and_interactive_init_full_allowed_ips(
+        self,
+    ) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            runner = make_standard_runner()
+            sys_adapter = make_system_adapter(root, runner, is_root=False)
+            bad_argvs = (
+                (["init", "--non-interactive", "--port", "\u0662\u0662"], False),
+                (["init", "--non-interactive", "--port", "51820\n"], False),
+                (["init", "--non-interactive", "--keepalive", "\u0662\u0665"], False),
+                (["init", "--non-interactive", "--keepalive", "25\n"], False),
+                (["init", "--non-interactive", "--ssh-port", "\u0662\u0662"], False),
+                (["init", "--non-interactive", "--ssh-port", "22\n"], False),
+                (["init", "--tunnel-mode", "full", "--allowed-ips", "10.0.0.0/24"], True),
+            )
+            for argv, tty in bad_argvs:
+                out = EncodedStringIO(is_tty=tty)
+                err = EncodedStringIO(is_tty=tty)
+                code = main(
+                    argv,
+                    system=sys_adapter,
+                    stdin=EncodedStringIO("", is_tty=tty),
+                    stdout=out,
+                    stderr=err,
+                    stdin_is_tty=tty,
+                    stdout_is_tty=tty,
+                )
+                self.assertEqual(code, int(ExitCode.USAGE_ERROR), f"Expected Exit 2 for {argv}")
+                self.assertIn("[ERR]", err.getvalue())
+                assert_pure_ascii_7bit(err.getvalue())
+
+    def test_m12_p2_33_noninteractive_show_reveal_and_qr_under_non_tty_streams(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            runner = make_standard_runner(qrencode_installed=True)
+            sys_adapter = make_system_adapter(root, runner, is_root=True)
+            cfg_dir = root / "ni-wg"
+            ctx = ExecutionContext.create(config_dir=cfg_dir, system=sys_adapter)
+            write_sample_server(ctx, with_peer=True)
+
+            out_show = EncodedStringIO(is_tty=False)
+            err_show = EncodedStringIO(is_tty=False)
+            rc_show = main(
+                ["peer", "show", "alice", "--non-interactive", "--reveal-secrets", "--config-dir", str(cfg_dir)],
+                system=sys_adapter,
+                stdin=EncodedStringIO("", is_tty=False),
+                stdout=out_show,
+                stderr=err_show,
+                stdin_is_tty=False,
+                stdout_is_tty=False,
+            )
+            self.assertEqual(rc_show, 0, err_show.getvalue())
+            self.assertIn(PEER1_PRIV, out_show.getvalue())
+            self.assertIn(PEER1_PSK, out_show.getvalue())
+
+            out_qr = EncodedStringIO(is_tty=False)
+            err_qr = EncodedStringIO(is_tty=False)
+            rc_qr = main(
+                ["peer", "qr", "alice", "--non-interactive", "--qr-format", "ascii", "--config-dir", str(cfg_dir)],
+                system=sys_adapter,
+                stdin=EncodedStringIO("", is_tty=False),
+                stdout=out_qr,
+                stderr=err_qr,
+                stdin_is_tty=False,
+                stdout_is_tty=False,
+            )
+            self.assertEqual(rc_qr, 0, err_qr.getvalue())
+            self.assertIn("### QR-ASCII ###", out_qr.getvalue())
+            assert_no_secrets_leaked(err_qr.getvalue() + out_qr.getvalue(), PEER1_PRIV, PEER1_PSK, SERVER_PRIV)
+
+    def test_m12_p2_33_tracked_secrets_and_system_exit_str_redaction_in_main(self) -> None:
+        def _raise_system_exit_with_tracked(_ns: object, ctx: ExecutionContext, _io: object) -> int:
+            ctx.track_secret(SERVER_PRIV)
+            raise SystemExit(f"Fatal token {SERVER_PRIV} \u2603")
+
+        out = EncodedStringIO()
+        err = EncodedStringIO()
+        with mock.patch("wg_setup.cli._dispatch_command", side_effect=_raise_system_exit_with_tracked):
+            rc = main(["peer", "list"], stdout=out, stderr=err)
+        self.assertEqual(rc, int(ExitCode.RUNTIME_ERROR))
+        self.assertIn("[ERR]", err.getvalue())
+        self.assertIn(REDACTED_VALUE, err.getvalue())
+        assert_pure_ascii_7bit(err.getvalue())
+        assert_no_secrets_leaked(err.getvalue(), SERVER_PRIV)
+
+        def _raise_runtime_with_tracked(_ns: object, ctx: ExecutionContext, _io: object) -> int:
+            ctx.track_secret(PEER1_PRIV)
+            raise RuntimeError(f"Unhandled secret {PEER1_PRIV}")
+
+        out2 = EncodedStringIO()
+        err2 = EncodedStringIO()
+        with mock.patch("wg_setup.cli._dispatch_command", side_effect=_raise_runtime_with_tracked):
+            rc2 = main(["peer", "list"], stdout=out2, stderr=err2)
+        self.assertEqual(rc2, int(ExitCode.RUNTIME_ERROR))
+        self.assertIn(REDACTED_VALUE, err2.getvalue())
+        assert_no_secrets_leaked(err2.getvalue(), PEER1_PRIV)
 
 
 if __name__ == "__main__":

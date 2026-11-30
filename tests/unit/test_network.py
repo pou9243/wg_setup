@@ -269,6 +269,49 @@ class TestServerAndPeerIpAllocation(unittest.TestCase):
                 allocate_peer_ips(ServerConfig(addresses=bad_addrs))
             self.assertEqual(ctx_bad.exception.exit_code, ExitCode.CONFLICT_ERROR)
 
+    def test_multiple_reserved_nets_exhaustion_4096_boundary_and_empty_unmanaged_allowed_ips(self) -> None:
+        # Pool exhaustion across multiple reserved_nets (10.8.0.0/17 + 10.8.128.0/17 in /16)
+        srv_exhausted = ServerConfig(
+            addresses=["10.8.0.1/16"],
+            peers=[
+                PeerConfig(public_key="p1", name="p1", managed=True, allowed_ips=["10.8.0.0/17"]),
+                PeerConfig(public_key="p2", name="p2", managed=True, allowed_ips=["10.8.128.0/17"]),
+            ],
+        )
+        with self.assertRaises(ConflictError) as ctx_exh:
+            allocate_peer_ips(srv_exhausted)
+        self.assertEqual(ctx_exh.exception.exit_code, ExitCode.CONFLICT_ERROR)
+
+        # 4096 (/20) boundary: /20 (4096 addrs) is expanded into used_v4, /19 (8192 addrs) stays reserved
+        srv_boundary = ServerConfig(
+            addresses=["10.8.0.1/16"],
+            peers=[
+                PeerConfig(public_key="p20", name="p20", managed=True, allowed_ips=["10.8.16.0/20"]),
+                PeerConfig(public_key="p19", name="p19", managed=True, allowed_ips=["10.8.32.0/19"]),
+            ],
+        )
+        used_v4, _ = extract_used_ips(srv_boundary)
+        self.assertEqual(len(used_v4), 1 + 4096)
+        self.assertIn(IPv4Address("10.8.16.0"), used_v4)
+        self.assertIn(IPv4Address("10.8.31.255"), used_v4)
+        self.assertNotIn(IPv4Address("10.8.32.0"), used_v4)
+        self.assertEqual(allocate_peer_ips(srv_boundary), ["10.8.0.2/32"])
+
+        # Empty AllowedIPs = in unmanaged raw_lines raises ConflictError (Exit 4)
+        srv_empty_unmanaged = ServerConfig(
+            addresses=["10.8.0.1/24"],
+            peers=[
+                PeerConfig(
+                    public_key="u_empty",
+                    managed=False,
+                    raw_lines=["[Peer]", "PublicKey = u_empty", "AllowedIPs = "],
+                )
+            ],
+        )
+        with self.assertRaises(ConflictError) as ctx_empty:
+            allocate_peer_ips(srv_empty_unmanaged)
+        self.assertEqual(ctx_empty.exception.exit_code, ExitCode.CONFLICT_ERROR)
+
 
 class TestHostRoutesAndSubnetConflict(unittest.TestCase):
     def test_list_host_routes_and_no_conflict_returns_routes(self) -> None:
@@ -362,6 +405,27 @@ class TestHostRoutesAndSubnetConflict(unittest.TestCase):
         with self.assertRaises(ValidationError):
             check_subnet_route_conflict(runner_wg0, "10.8.0.0/24", ignore_interface="../bad")
 
+        # Supernet (10.0.0.0/8), sub-subnet (10.8.0.128/25), and non-ignored prefix lookalike wg0-extra
+        for conflict_route in (
+            "10.0.0.0/8 dev eth1 proto static\n",
+            "10.8.0.128/25 dev eth1 proto static\n",
+            "10.8.0.0/24 dev wg0-extra proto kernel scope link\n",
+        ):
+            runner_c = MockRunner(
+                responses={
+                    ("ip", "-4", "route", "show"): CommandResult(
+                        ("ip", "-4", "route", "show"),
+                        0,
+                        conflict_route,
+                        "",
+                    )
+                }
+            )
+            with self.subTest(conflict_route=conflict_route):
+                with self.assertRaises(ConflictError) as ctx_c:
+                    check_subnet_route_conflict(runner_c, "10.8.0.0/24", ignore_interface="wg0")
+                self.assertEqual(ctx_c.exception.exit_code, ExitCode.CONFLICT_ERROR)
+
 
 class TestExternalNicAndPublicIpDetection(unittest.TestCase):
     def test_detect_default_interface_v4_v6_ecmp_invalid_and_fallback(self) -> None:
@@ -427,17 +491,32 @@ class TestExternalNicAndPublicIpDetection(unittest.TestCase):
     def test_detect_public_ip_probe_fn_and_local_addr_and_dry_run_delegation(self) -> None:
         runner = MockRunner()
 
-        # probe_fn valid endpoint (canonicalized IPv6)
+        # probe_fn valid globally routable endpoint (canonicalized IPv6)
         self.assertEqual(
-            detect_public_ip(runner, external_nic="eth0", probe_fn=lambda: "2001:0db8::1"),
-            "2001:db8::1",
+            detect_public_ip(
+                runner,
+                external_nic="eth0",
+                probe_fn=lambda: "2606:4700:4700:0:0:0:0:1111",
+            ),
+            "2606:4700:4700::1111",
         )
         self.assertEqual(len(runner.calls), 0)
 
-        # probe_fn invalid string propagates ValidationError (Exit 2)
-        with self.assertRaises(ValidationError) as ctx_probe:
-            detect_public_ip(runner, probe_fn=lambda: "bad endpoint\n")
-        self.assertEqual(ctx_probe.exception.exit_code, ExitCode.USAGE_ERROR)
+        # probe_fn invalid string, non-IP, zone ID, or non-public IP raises ValidationError (Exit 2)
+        for bad_probe in (
+            "bad endpoint\n",
+            "10.0.0.1",
+            "127.0.0.1",
+            "169.254.169.254",
+            "2001:0db8::1",
+            "Forbidden",
+            "<html>502</html>",
+            "fe80::1%eth0",
+        ):
+            with self.subTest(bad_probe=bad_probe):
+                with self.assertRaises(ValidationError) as ctx_probe:
+                    detect_public_ip(runner, probe_fn=lambda v=bad_probe: v)
+                self.assertEqual(ctx_probe.exception.exit_code, ExitCode.USAGE_ERROR)
 
         # invalid external_nic raises ValidationError (Exit 2)
         with self.assertRaises(ValidationError):
@@ -815,6 +894,79 @@ class TestMultiSourceSshPortDetection(unittest.TestCase):
                 with self.assertRaises(ValidationError) as ctx:
                     merge_ssh_ports(res_empty, bad_cli)  # type: ignore[arg-type]
                 self.assertEqual(ctx.exception.exit_code, ExitCode.USAGE_ERROR)
+
+    def test_sshd_match_include_match_all_malformed_ssh_connection_and_lc_all_c(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            paths = SystemPaths.under_root(root)
+            paths.sshd_config.parent.mkdir(parents=True, exist_ok=True)
+            paths.sshd_config_d.mkdir(parents=True, exist_ok=True)
+
+            (paths.sshd_config.parent / "ignored_in_match.conf").write_text(
+                "Port 2288\n",
+                encoding="utf-8",
+            )
+            paths.sshd_config.write_text(
+                "\n".join(
+                    [
+                        "Port 2201",
+                        "Match User alice",
+                        "Include ignored_in_match.conf",
+                        "Port 2299",
+                        "Match all",
+                        "Port 2297",
+                    ]
+                )
+                + "\n",
+                encoding="utf-8",
+            )
+            (paths.sshd_config_d / "99-match-all.conf").write_text(
+                "Match all\nInclude ../ignored_in_match.conf\nPort 2296\n",
+                encoding="utf-8",
+            )
+
+            runner = MockRunner(
+                responses={
+                    (
+                        "systemctl",
+                        "show",
+                        "ssh.socket",
+                        "-p",
+                        "ActiveState",
+                        "-p",
+                        "UnitFileState",
+                        "-p",
+                        "Listen",
+                    ): CommandResult((), 0, "ActiveState=inactive\nUnitFileState=disabled\n", ""),
+                    ("ss", "-tlnp"): CommandResult((), 0, "", ""),
+                }
+            )
+            res = detect_ssh_ports(runner, paths, environ={})
+            self.assertEqual(res.config_ports, [2201])
+            self.assertEqual(res.ports, [2201])
+
+            systemctl_calls = [c for c in runner.calls if c.args[0] == "systemctl"]
+            ss_calls = [c for c in runner.calls if c.args[0] == "ss"]
+            self.assertEqual(len(systemctl_calls), 1)
+            self.assertEqual(len(ss_calls), 1)
+            self.assertEqual(systemctl_calls[0].env, {"LC_ALL": "C"})
+            self.assertEqual(ss_calls[0].env, {"LC_ALL": "C"})
+
+            # Malformed SSH_CONNECTION values must safely yield empty env_ports
+            for bad_conn in (
+                "198.51.100.5 51234 192.0.2.10",  # < 4 tokens
+                "198.51.100.5 51234 192.0.2.10 0",
+                "198.51.100.5 51234 192.0.2.10 65536",
+                "198.51.100.5 51234 192.0.2.10 22\n",
+                "198.51.100.5 51234 192.0.2.10 abc",
+            ):
+                with self.subTest(bad_conn=bad_conn):
+                    res_bad = detect_ssh_ports(
+                        runner,
+                        paths,
+                        environ={"SSH_CONNECTION": bad_conn},
+                    )
+                    self.assertEqual(res_bad.env_ports, [])
 
 
 if __name__ == "__main__":

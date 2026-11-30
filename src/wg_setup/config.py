@@ -509,6 +509,7 @@ class _PeerParseBuffer:
         self.extra_lines: list[str] = []
         self.raw_lines: list[str] = list(raw_lines) if raw_lines is not None else []
         self.saw_public_key = False
+        self.public_key_line: int | None = None
         self.saw_preshared_key = False
         self.saw_allowed_ips = False
         self.saw_keepalive = False
@@ -540,6 +541,7 @@ class _PeerParseBuffer:
                 )
             self.public_key = val
             self.saw_public_key = True
+            self.public_key_line = line_no
         elif lower_key == "presharedkey":
             if self.saw_preshared_key:
                 raise _conflict(
@@ -596,6 +598,12 @@ class _PeerParseBuffer:
                 source_label=source_label,
             )
             self.saw_endpoint = True
+        elif self.managed and lower_key == "privatekey":
+            raise _conflict(
+                "Unexpected PrivateKey in [Peer]",
+                line_no=line_no,
+                source_label=source_label,
+            )
         elif self.managed:
             self.extra_lines.append(raw_line)
 
@@ -658,6 +666,18 @@ def parse_server_config(
 
     peers: list[PeerConfig] = []
     managed_peer_names: set[str] = set()
+    seen_public_keys: set[str] = set()
+
+    def _append_finalized_peer(buf: _PeerParseBuffer, *, fallback_line_no: int | None) -> None:
+        peer_cfg = buf.finalize(line_no=fallback_line_no, source_label=source_label)
+        if peer_cfg.public_key in seen_public_keys:
+            raise _conflict(
+                "Duplicate PublicKey across [Peer] blocks",
+                line_no=buf.public_key_line if buf.public_key_line is not None else fallback_line_no,
+                source_label=source_label,
+            )
+        seen_public_keys.add(peer_cfg.public_key)
+        peers.append(peer_cfg)
 
     state = _STATE_BEFORE_INTERFACE
     pending_comments: list[str] = []
@@ -751,11 +771,9 @@ def parse_server_config(
                             if pending_comments:
                                 current_peer.raw_lines.extend(pending_comments)
                                 pending_comments.clear()
-                            peers.append(
-                                current_peer.finalize(
-                                    line_no=current_peer_start_line,
-                                    source_label=source_label,
-                                )
+                            _append_finalized_peer(
+                                current_peer,
+                                fallback_line_no=current_peer_start_line,
                             )
                             current_peer = None
                         elif state == _STATE_AFTER_PEER:
@@ -790,12 +808,7 @@ def parse_server_config(
                             line_no=line_no,
                             source_label=source_label,
                         )
-                    peers.append(
-                        current_peer.finalize(
-                            line_no=line_no,
-                            source_label=source_label,
-                        )
-                    )
+                    _append_finalized_peer(current_peer, fallback_line_no=line_no)
                     managed_peer_names.add(peer_name)
                     current_peer = None
                     current_peer_start_line = None
@@ -813,7 +826,7 @@ def parse_server_config(
                 current_peer.extra_lines.append(line)
             continue
 
-        if stripped.startswith("[") or stripped.endswith("]"):
+        if stripped.startswith("[") or (stripped.endswith("]") and "=" not in stripped):
             if not (stripped.startswith("[") and stripped.endswith("]")):
                 raise _conflict(
                     "Malformed section header",
@@ -850,11 +863,9 @@ def parse_server_config(
                     )
                 if state == _STATE_IN_UNMANAGED_PEER:
                     assert current_peer is not None
-                    peers.append(
-                        current_peer.finalize(
-                            line_no=current_peer_start_line,
-                            source_label=source_label,
-                        )
+                    _append_finalized_peer(
+                        current_peer,
+                        fallback_line_no=current_peer_start_line,
                     )
                 current_peer = _PeerParseBuffer(
                     managed=False,
@@ -938,6 +949,12 @@ def parse_server_config(
                     )
                 private_key = val
                 saw_private_key = True
+            elif lower_key == "presharedkey":
+                raise _conflict(
+                    "Unexpected PresharedKey in [Interface]",
+                    line_no=line_no,
+                    source_label=source_label,
+                )
             elif lower_key == "postup":
                 if not val:
                     raise _conflict(
@@ -990,11 +1007,9 @@ def parse_server_config(
         if pending_comments:
             current_peer.raw_lines.extend(pending_comments)
             pending_comments.clear()
-        peers.append(
-            current_peer.finalize(
-                line_no=current_peer_start_line,
-                source_label=source_label,
-            )
+        _append_finalized_peer(
+            current_peer,
+            fallback_line_no=current_peer_start_line,
         )
     elif state == _STATE_AFTER_PEER:
         if pending_comments:
@@ -1093,6 +1108,31 @@ def _render_metadata_headers(metadata: ServerMetadata) -> list[str]:
     return [f"# {key}={values[key]}" for key in WG_SETUP_HEADER_KEYS]
 
 
+def _validate_extra_config_line(extra: str, *, context: str) -> str:
+    """Validate an extra config/comment line against secret directives, sections, and markers."""
+    if not isinstance(extra, str) or _has_disallowed_line_control(extra) or "\n" in extra or "\r" in extra:
+        raise ValidationError(f"Invalid {context} extra line: contains forbidden characters.")
+    stripped = extra.strip()
+    if stripped.startswith("[") or (stripped.endswith("]") and "=" not in stripped):
+        raise ValidationError(f"Invalid {context} extra line: section header syntax is not allowed.")
+    if stripped.startswith("#"):
+        comment_body = stripped[1:].lstrip(" \t")
+        for prefix in ("BEGIN_PEER", "END_PEER"):
+            if comment_body == prefix or (
+                comment_body.startswith(prefix) and comment_body[len(prefix)] in (" ", "\t", ":", "=")
+            ):
+                raise ValidationError(
+                    f"Invalid {context} extra line: peer marker comment is not allowed."
+                )
+    elif not stripped.startswith(";") and "=" in stripped:
+        key = stripped.split("=", 1)[0].strip().lower()
+        if key in ("privatekey", "presharedkey"):
+            raise ValidationError(
+                f"Invalid {context} extra line: '{key}' directive is not allowed."
+            )
+    return extra
+
+
 def _render_structured_peer_lines(peer: PeerConfig, *, managed: bool) -> list[str]:
     """Validate and render structured [Peer] directive lines."""
     pub_key = _validate_wg_key_or_placeholder(
@@ -1129,9 +1169,7 @@ def _render_structured_peer_lines(peer: PeerConfig, *, managed: bool) -> list[st
             lines.append(f"PersistentKeepalive = {keepalive}")
 
     for extra in peer.extra_lines:
-        if not isinstance(extra, str) or _has_disallowed_line_control(extra) or "\n" in extra or "\r" in extra:
-            raise ValidationError("Invalid peer extra line: contains forbidden characters.")
-        lines.append(extra)
+        lines.append(_validate_extra_config_line(extra, context="peer"))
 
     return lines
 
@@ -1172,11 +1210,10 @@ def render_server_config(config: ServerConfig, *, redact_secrets: bool = False) 
         lines.append(f"PostDown = {cmd}")
 
     for extra in config.extra_interface_lines:
-        if not isinstance(extra, str) or _has_disallowed_line_control(extra) or "\n" in extra or "\r" in extra:
-            raise ValidationError("Invalid [Interface] extra line.")
-        lines.append(extra)
+        lines.append(_validate_extra_config_line(extra, context="[Interface]"))
 
     seen_managed_names: set[str] = set()
+    seen_public_keys: set[str] = set()
     for peer in config.peers:
         if not isinstance(peer, PeerConfig):
             raise ValidationError("Invalid PeerConfig object.")
@@ -1188,14 +1225,19 @@ def render_server_config(config: ServerConfig, *, redact_secrets: bool = False) 
             if valid_name in seen_managed_names:
                 raise ConflictError(f"Duplicate managed peer name '{valid_name}'.")
             seen_managed_names.add(valid_name)
+            peer_lines = _render_structured_peer_lines(peer, managed=True)
+            if peer.public_key in seen_public_keys:
+                raise ConflictError("Duplicate PublicKey across [Peer] blocks.")
+            seen_public_keys.add(peer.public_key)
             lines.append(f"# BEGIN_PEER {valid_name}")
-            lines.extend(_render_structured_peer_lines(peer, managed=True))
+            lines.extend(peer_lines)
             lines.append(f"# END_PEER {valid_name}")
         else:
             raw_copy = list(peer.raw_lines)
             while raw_copy and raw_copy[-1].strip() == "":
                 raw_copy.pop()
             if raw_copy:
+                raw_pub: str | None = None
                 for raw_line in raw_copy:
                     if (
                         not isinstance(raw_line, str)
@@ -1204,9 +1246,23 @@ def render_server_config(config: ServerConfig, *, redact_secrets: bool = False) 
                         or "\r" in raw_line
                     ):
                         raise ValidationError("Invalid unmanaged peer raw line.")
+                    stripped_raw = raw_line.strip()
+                    if not stripped_raw.startswith(("#", ";")) and "=" in stripped_raw:
+                        raw_k, raw_v = stripped_raw.split("=", 1)
+                        if raw_k.strip().lower() == "publickey":
+                            raw_pub = raw_v.strip()
                     lines.append(raw_line)
+                pub_key = peer.public_key or (raw_pub or "")
+                if pub_key:
+                    if pub_key in seen_public_keys:
+                        raise ConflictError("Duplicate PublicKey across [Peer] blocks.")
+                    seen_public_keys.add(pub_key)
             else:
-                lines.extend(_render_structured_peer_lines(peer, managed=False))
+                peer_lines = _render_structured_peer_lines(peer, managed=False)
+                if peer.public_key in seen_public_keys:
+                    raise ConflictError("Duplicate PublicKey across [Peer] blocks.")
+                seen_public_keys.add(peer.public_key)
+                lines.extend(peer_lines)
 
     rendered = "\n".join(lines) + "\n"
     if redact_secrets:

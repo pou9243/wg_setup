@@ -27,9 +27,10 @@ from wg_setup.models import (
     ServerConfig,
     ServerMetadata,
     TunnelMode,
+    WgEnvironmentError,
 )
 from wg_setup.network import get_server_addresses
-from wg_setup.system import CommandResult, SystemAdapter, SystemPaths
+from wg_setup.system import CommandResult, SystemAdapter, SystemPaths, _validate_command_args
 
 if TYPE_CHECKING:
     from wg_setup.service import ExecutionContext
@@ -149,7 +150,7 @@ class MockRunner:
         stream_to_stderr: object | None = None,
     ) -> CommandResult:
         """Simulate running an external command without touching the host."""
-        args_tuple = tuple(args)
+        args_tuple = _validate_command_args(args)
         self.calls.append(
             RecordedCall(
                 args=args_tuple,
@@ -162,6 +163,8 @@ class MockRunner:
         )
         outcome = self._lookup_outcome(args_tuple)
         if outcome is None:
+            if args_tuple[0] in self.which_map and self.which_map[args_tuple[0]] is None:
+                raise WgEnvironmentError(f"Required command not found: {args_tuple[0]}.")
             result = CommandResult(
                 args=args_tuple,
                 returncode=self.default_returncode,
@@ -458,6 +461,10 @@ def make_standard_runner(
                 ["ip", "-4", "-o", "addr", "show", "dev", ext_nic],
                 CommandResult(("ip", "-4", "-o", "addr", "show", "dev", ext_nic), 0, "", ""),
             )
+            runner.set_prefix_response(
+                ["ip", "-6", "-o", "addr", "show"],
+                CommandResult(("ip", "-6", "-o", "addr", "show"), 1, "", ""),
+            )
         runner.set_response(
             ["ip", "-4", "route", "show"],
             CommandResult(("ip", "-4", "route", "show"), 0, f"default via 192.0.2.1 dev {ext_nic}\n", ""),
@@ -471,6 +478,15 @@ def make_standard_runner(
             ["ip", "-4", "route", "show"],
             CommandResult(("ip", "-4", "route", "show"), 0, "", ""),
         )
+        if not public_ip:
+            runner.set_prefix_response(
+                ["ip", "-4", "-o", "addr", "show"],
+                CommandResult(("ip", "-4", "-o", "addr", "show"), 1, "", ""),
+            )
+            runner.set_prefix_response(
+                ["ip", "-6", "-o", "addr", "show"],
+                CommandResult(("ip", "-6", "-o", "addr", "show"), 1, "", ""),
+            )
 
     runner.set_response(
         ["ip", "-6", "route", "show"],
@@ -493,6 +509,10 @@ def make_standard_runner(
             "Status: active\n" if ufw_active else "Status: inactive\n",
             "",
         ),
+    )
+    runner.set_response(
+        ["ufw", "--version"],
+        CommandResult(("ufw", "--version"), 0, "ufw 0.36.2\n", ""),
     )
     runner.set_response(
         ["nft", "list", "ruleset"],

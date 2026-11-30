@@ -21,6 +21,7 @@ from wg_setup.config import (
     load_server_config_file,
     render_client_config,
     render_server_config,
+    save_client_config_file,
     save_server_config_file,
 )
 from wg_setup.crypto import ensure_secure_dir, read_secure_file
@@ -49,6 +50,7 @@ from wg_setup.service import (
     PeerAddOptions,
     PeerListRow,
     PeerQrOptions,
+    PeerQrPrepared,
     PeerRemoveOptions,
     UNSET,
     UndoCheckpoint,
@@ -56,6 +58,8 @@ from wg_setup.service import (
     WgInterruptedError,
     WgRollbackFailedError,
     WgRollbackSucceededError,
+    _redact_inline_and_tracked,
+    _run_transaction,
     build_init_plan,
     build_peer_add_plan,
     build_peer_remove_plan,
@@ -326,18 +330,29 @@ def _standard_system_runner(
     }
     runner = MockRunner(which_map=which_map, default_returncode=0)
 
+    key_pairs = [
+        (SERVER_PRIV, SERVER_PUB),
+        (PEER1_PRIV, PEER1_PUB),
+        (PEER2_PRIV, PEER2_PUB),
+        (_key(10), _key(11)),
+        (_key(12), _key(13)),
+    ]
+    priv_to_pub = {priv: pub for priv, pub in key_pairs}
+    genkey_idx = [0]
+
     def handle_wg_genkey(_args: tuple[str, ...], **_kw: object) -> CommandResult:
-        return CommandResult(("wg", "genkey"), 0, f"{SERVER_PRIV}\n", "")
+        idx = genkey_idx[0]
+        genkey_idx[0] += 1
+        if idx < len(key_pairs):
+            priv = key_pairs[idx][0]
+        else:
+            priv = _key(20 + idx * 2)
+            priv_to_pub[priv] = _key(21 + idx * 2)
+        return CommandResult(("wg", "genkey"), 0, f"{priv}\n", "")
 
     def handle_wg_pubkey(_args: tuple[str, ...], *, input_text: str | None = None, **_kw: object) -> CommandResult:
         key = (input_text or "").strip()
-        if key == SERVER_PRIV:
-            return CommandResult(("wg", "pubkey"), 0, f"{SERVER_PUB}\n", "")
-        if key == PEER1_PRIV:
-            return CommandResult(("wg", "pubkey"), 0, f"{PEER1_PUB}\n", "")
-        if key == PEER2_PRIV:
-            return CommandResult(("wg", "pubkey"), 0, f"{PEER2_PUB}\n", "")
-        return CommandResult(("wg", "pubkey"), 0, f"{PEER1_PUB}\n", "")
+        return CommandResult(("wg", "pubkey"), 0, f"{priv_to_pub.get(key, PEER1_PUB)}\n", "")
 
     def handle_wg_genpsk(_args: tuple[str, ...], **_kw: object) -> CommandResult:
         return CommandResult(("wg", "genpsk"), 0, f"{PEER1_PSK}\n", "")
@@ -398,6 +413,7 @@ def _standard_system_runner(
     )
     runner.set_response(["ss", "-tlnp"], CommandResult(("ss", "-tlnp"), 0, ss_lines + ("\n" if ss_lines else ""), ""))
     runner.set_response(["ufw", "status"], CommandResult(("ufw", "status"), 0, "Status: inactive\n", ""))
+    runner.set_response(["ufw", "--version"], CommandResult(("ufw", "--version"), 0, "ufw 0.36.2\n", ""))
     runner.set_response(["systemctl", "is-active", "--quiet", "nftables"], CommandResult(("systemctl", "is-active", "--quiet", "nftables"), 3, "", ""))
     runner.set_response(["systemctl", "is-enabled", "--quiet", "nftables"], CommandResult(("systemctl", "is-enabled", "--quiet", "nftables"), 1, "disabled\n", ""))
     runner.set_response(["nft", "list", "ruleset"], CommandResult(("nft", "list", "ruleset"), 0, "", ""))
@@ -1562,6 +1578,1059 @@ class TestAdditionalEdgeCases(unittest.TestCase):
             self.assertEqual(syncconf_after - syncconf_before, 2)  # forward remove + rollback restore!
             self.assertEqual(read_secure_file(ctx_ok.config_path), with_alice)
             self.assertTrue(ctx_ok.client_config_path("alice").exists())
+
+
+class TestM12AuditRegressions(unittest.TestCase):
+    def test_m12_p1_03_orphan_client_config_no_store_removal_and_rollback(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            runner = _standard_system_runner()
+            sys_adapter = _make_system_adapter(root, runner, is_root=False)
+            ctx = ExecutionContext.create(
+                config_dir=root / "cfg",
+                system=sys_adapter,
+                stdout=io.StringIO(),
+                stderr=io.StringIO(),
+                non_interactive=True,
+            )
+            _write_sample_server(ctx, endpoint="203.0.113.10", ipv6_subnet=None)
+
+            orphan_path = ctx.client_config_path("alice")
+            orphan_body = (
+                f"[Interface]\nPrivateKey = {PEER1_PRIV}\nAddress = 10.8.0.99/32\n\n"
+                f"[Peer]\nPublicKey = {SERVER_PUB}\nAllowedIPs = 0.0.0.0/0\nEndpoint = 203.0.113.10:51820\n"
+            )
+            orphan_path.write_text(orphan_body, encoding="utf-8")
+            os.chmod(orphan_path, 0o600)
+
+            # Preflight warnings differentiate store=True vs store=False.
+            pre_replace = preflight_peer_add(ctx, PeerAddOptions(name="alice", store_client_key=True))
+            self.assertTrue(
+                any("exists and will be replaced." in w for w in pre_replace.env.warnings)
+            )
+            pre_remove = preflight_peer_add(
+                ctx,
+                PeerAddOptions(name="alice", store_client_key=False, print_stdout=True),
+            )
+            self.assertTrue(
+                any(
+                    "exists and will be removed (--no-store-client-key)." in w
+                    for w in pre_remove.env.warnings
+                )
+            )
+
+            # 1. If one-time delivery (--qr) fails, rollback MUST restore the pre-existing orphan file cleanly.
+            runner.set_response(["qrencode", "-t", "ASCII"], CommandResult(("qrencode",), 1, "", "qr error"))
+            before_srv = read_secure_file(ctx.config_path)
+            with self.assertRaises(WgRollbackSucceededError):
+                run_peer_add(
+                    ctx,
+                    PeerAddOptions(
+                        name="alice",
+                        store_client_key=False,
+                        qr=True,
+                        qr_format=QrFormat.ASCII,
+                    ),
+                )
+            self.assertTrue(orphan_path.exists())
+            self.assertEqual(stat.S_IMODE(os.lstat(orphan_path).st_mode), 0o600)
+            self.assertEqual(read_secure_file(orphan_path), orphan_body)
+            self.assertEqual(read_secure_file(ctx.config_path), before_srv)
+
+            # 2. Successful peer add with --no-store-client-key unlinks the orphan file.
+            out_dir = root / "exports"
+            out_dir.mkdir()
+            ext_out = out_dir / "alice-one-time.conf"
+            res = run_peer_add(
+                ctx,
+                PeerAddOptions(name="alice", store_client_key=False, output_path=ext_out),
+            )
+            self.assertIsNone(res.client_config_path)
+            self.assertFalse(orphan_path.exists())
+            self.assertTrue(ext_out.exists())
+
+            list_res = run_peer_list(ctx)
+            self.assertEqual(list_res.orphan_files, [])
+            self.assertEqual(list_res.rows, [PeerListRow("alice", "10.8.0.2/32", True, False)])
+
+            with self.assertRaises(ConflictError) as qr_err:
+                run_peer_qr(ctx, PeerQrOptions(name="alice"))
+            self.assertEqual(qr_err.exception.exit_code, ExitCode.CONFLICT_ERROR)
+
+            with self.assertRaises(ConflictError) as show_err:
+                run_peer_show(ctx, "alice", reveal_secrets=True)
+            self.assertEqual(show_err.exception.exit_code, ExitCode.CONFLICT_ERROR)
+
+    def test_m12_p2_23_build_init_plan_recomputes_routes_firewall_nat_and_warnings(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            runner = _standard_system_runner(
+                has_iptables=True,
+                has_ip6tables=False,
+                has_nft=False,
+                has_ufw=False,
+                ssh_ports=(22,),
+            )
+            sys_adapter = _make_system_adapter(root, runner, is_root=True, ssh_ports=(22,))
+            ctx = ExecutionContext.create(
+                system=sys_adapter,
+                stdout=io.StringIO(),
+                stderr=io.StringIO(),
+                non_interactive=True,
+            )
+
+            pre = preflight_init(ctx, InitOptions(endpoint="203.0.113.10"))
+            self.assertTrue(
+                any("leaving host firewall unchanged" in w for w in pre.warnings)
+            )
+
+            # Two-stage caller enables firewall + IPv6 + custom port + extra SSH port, while ip6tables/nft are missing.
+            with self.assertRaises(WgEnvironmentError) as nat_err:
+                build_init_plan(
+                    ctx,
+                    InitOptions(
+                        endpoint="203.0.113.10",
+                        enable_firewall=True,
+                        enable_ipv6=True,
+                        port=51821,
+                        ssh_ports=[2222],
+                    ),
+                    pre,
+                )
+            self.assertEqual(nat_err.exception.exit_code, ExitCode.ENV_ERROR)
+
+            # With ip6tables available, build_init_plan recomputes FirewallPlan and refreshes warnings.
+            runner_v6 = _standard_system_runner(
+                has_iptables=True,
+                has_ip6tables=True,
+                has_nft=False,
+                ssh_ports=(22,),
+            )
+            sys_v6 = _make_system_adapter(root, runner_v6, is_root=True, ssh_ports=(22,))
+            ctx_v6 = ExecutionContext.create(
+                system=sys_v6,
+                stdout=io.StringIO(),
+                stderr=io.StringIO(),
+                non_interactive=True,
+            )
+            pre_v6 = preflight_init(ctx_v6, InitOptions(endpoint="203.0.113.10"))
+            plan_v6 = build_init_plan(
+                ctx_v6,
+                InitOptions(
+                    endpoint="203.0.113.10",
+                    enable_firewall=True,
+                    enable_ipv6=True,
+                    port=51821,
+                    ssh_ports=[2222],
+                ),
+                pre_v6,
+            )
+            self.assertIsNotNone(plan_v6.firewall_plan)
+            assert plan_v6.firewall_plan is not None
+            self.assertTrue(plan_v6.firewall_plan.modify_firewall)
+            self.assertEqual(plan_v6.firewall_plan.wg_port, 51821)
+            self.assertEqual(plan_v6.firewall_plan.ssh_ports, [22, 2222])
+            self.assertTrue(plan_v6.firewall_plan.ipv6_enabled)
+            self.assertEqual(plan_v6.nat_tool, "iptables")
+            self.assertFalse(
+                any("leaving host firewall unchanged" in w for w in plan_v6.execution_plan.warnings)
+            )
+
+            # Changing subnet in build_init_plan to a conflicting host route must raise ConflictError (Exit 4).
+            runner_v6.set_response(
+                ["ip", "-4", "route", "show"],
+                CommandResult(
+                    ("ip", "-4", "route", "show"),
+                    0,
+                    "default via 192.0.2.1 dev eth0\n10.99.0.0/24 dev eth0 proto kernel scope link src 10.99.0.5\n",
+                    "",
+                ),
+            )
+            with self.assertRaises(ConflictError) as route_err:
+                build_init_plan(
+                    ctx_v6,
+                    InitOptions(endpoint="203.0.113.10", subnet="10.99.0.0/24"),
+                    pre_v6,
+                )
+            self.assertEqual(route_err.exception.exit_code, ExitCode.CONFLICT_ERROR)
+
+            # Dry-run two-stage caller switching to enable_firewall + no backend + IPv6 refreshes dry_run_requirements.
+            runner_dry = _standard_system_runner(
+                has_iptables=False,
+                has_ip6tables=False,
+                has_nft=False,
+                has_ufw=False,
+                ssh_ports=(22,),
+            )
+            sys_dry = _make_system_adapter(root, runner_dry, is_root=False, ssh_ports=(22,))
+            ctx_dry = ExecutionContext.create(
+                dry_run=True,
+                system=sys_dry,
+                stdout=io.StringIO(),
+                stderr=io.StringIO(),
+                non_interactive=True,
+            )
+            pre_dry = preflight_init(ctx_dry, InitOptions(endpoint="203.0.113.10"))
+            plan_dry = build_init_plan(
+                ctx_dry,
+                InitOptions(
+                    endpoint="203.0.113.10",
+                    enable_firewall=True,
+                    enable_ipv6=True,
+                    port=51821,
+                    ssh_ports=[2222],
+                ),
+                pre_dry,
+            )
+            self.assertIn(
+                "firewall backend (ufw, nftables, or iptables)",
+                plan_dry.execution_plan.dry_run_requirements,
+            )
+            self.assertIn(
+                "NAT tool (iptables/ip6tables or nft)",
+                plan_dry.execution_plan.dry_run_requirements,
+            )
+
+    def test_m12_p2_24_relative_config_dir_normalized_to_absolute(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            runner = _standard_system_runner()
+            sys_adapter = _make_system_adapter(root, runner, is_root=False)
+            orig_cwd = os.getcwd()
+            try:
+                os.chdir(root)
+                ctx = ExecutionContext.create(
+                    config_dir="./wg-out",
+                    snapshot_base_dir="./snaps",
+                    system=sys_adapter,
+                    stdout=io.StringIO(),
+                    stderr=io.StringIO(),
+                    non_interactive=True,
+                )
+                self.assertTrue(ctx.config_dir.is_absolute())
+                self.assertEqual(ctx.config_dir, Path(os.path.abspath("wg-out")))
+                self.assertIsNotNone(ctx.snapshot_base_dir)
+                assert ctx.snapshot_base_dir is not None
+                self.assertTrue(ctx.snapshot_base_dir.is_absolute())
+                self.assertTrue(ctx.implicit_output_only)
+
+                run_init(ctx, InitOptions(endpoint="203.0.113.10"))
+                raw_conf = read_secure_file(ctx.config_path)
+                self.assertIn(f"# WG_SETUP_CLIENT_DIR={ctx.clients_dir}", raw_conf)
+                loaded = load_server_config_file(ctx.config_path, require_metadata=True)
+                self.assertTrue(Path(loaded.metadata.client_dir).is_absolute())
+
+                rel_sub = os.path.relpath(root / "rel-sub-out", root)
+                ctx_rel = ExecutionContext.create(
+                    config_dir=rel_sub,
+                    system=sys_adapter,
+                    stdout=io.StringIO(),
+                    stderr=io.StringIO(),
+                    non_interactive=True,
+                )
+                self.assertTrue(ctx_rel.config_dir.is_absolute())
+                self.assertTrue(ctx_rel.implicit_output_only)
+            finally:
+                os.chdir(orig_cwd)
+
+    def test_m12_p2_25_redact_inline_preserves_placeholders_and_masks_u2028(self) -> None:
+        self.assertEqual(
+            _redact_inline_and_tracked(f"PrivateKey = {NOT_STORED_SECRET_VALUE}\n"),
+            f"PrivateKey = {NOT_STORED_SECRET_VALUE}\n",
+        )
+        self.assertEqual(
+            _redact_inline_and_tracked(f"msg: PrivateKey = {NOT_STORED_SECRET_VALUE} ok\n"),
+            f"msg: PrivateKey = {NOT_STORED_SECRET_VALUE} ok\n",
+        )
+        self.assertEqual(
+            _redact_inline_and_tracked(f"PrivateKey = {DRY_RUN_KEY_PLACEHOLDER}\n"),
+            f"PrivateKey = {DRY_RUN_KEY_PLACEHOLDER}\n",
+        )
+        self.assertEqual(
+            _redact_inline_and_tracked(f"err: PresharedKey={DRY_RUN_KEY_PLACEHOLDER}\n"),
+            f"err: PresharedKey={DRY_RUN_KEY_PLACEHOLDER}\n",
+        )
+
+        # Inline PrivateKey/PresharedKey redaction in messages.
+        self.assertEqual(
+            _redact_inline_and_tracked(f"failed PrivateKey={SERVER_PRIV} and PresharedKey = {PEER1_PSK}"),
+            f"failed PrivateKey = {REDACTED_VALUE} and PresharedKey = {REDACTED_VALUE}",
+        )
+        self.assertEqual(
+            _redact_inline_and_tracked(f"msg: PrivateKey = {SERVER_PRIV} failed"),
+            f"msg: PrivateKey = {REDACTED_VALUE} failed",
+        )
+        self.assertEqual(
+            _redact_inline_and_tracked(f"PrivateKey = {SERVER_PRIV} trailing\n"),
+            f"PrivateKey = {REDACTED_VALUE}\n",
+        )
+
+        # Unicode line separator (\u2028) and vertical tab (\x0b) must NEVER split or leak suffix.
+        redacted_line = _redact_inline_and_tracked("PrivateKey = secret\u2028leaked\n")
+        self.assertEqual(redacted_line, f"PrivateKey = {REDACTED_VALUE}\n")
+        self.assertNotIn("leaked", redacted_line)
+
+        redacted_inline = _redact_inline_and_tracked("err: PrivateKey = secret\u2028leaked\n")
+        self.assertEqual(redacted_inline, f"err: PrivateKey = {REDACTED_VALUE}\n")
+        self.assertNotIn("leaked", redacted_inline)
+
+        redacted_vtab = _redact_inline_and_tracked("err: PresharedKey = secret\x0bleaked\n")
+        self.assertEqual(redacted_vtab, f"err: PresharedKey = {REDACTED_VALUE}\n")
+        self.assertNotIn("leaked", redacted_vtab)
+
+        # Empty directive followed by newline must not eat next line.
+        self.assertEqual(
+            _redact_inline_and_tracked("msg: PrivateKey = \nPublicKey = keepme\n"),
+            "msg: PrivateKey = \nPublicKey = keepme\n",
+        )
+
+    def test_m12_p2_26_concurrent_output_creation_not_deleted_by_rollback(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            runner = _standard_system_runner()
+            sys_adapter = _make_system_adapter(root, runner, is_root=False)
+            out_dir = root / "exports"
+            out_dir.mkdir()
+            ext_target = out_dir / "race.conf"
+            ctx = ExecutionContext.create(
+                config_dir=root / "cfg",
+                system=sys_adapter,
+                stdout=io.StringIO(),
+                stderr=io.StringIO(),
+                non_interactive=True,
+            )
+            _write_sample_server(ctx, endpoint="203.0.113.10", ipv6_subnet=None)
+            before_srv = read_secure_file(ctx.config_path)
+
+            real_save = save_client_config_file
+
+            def racing_save(path: str | Path, client: ClientConfig, **kwargs: object) -> Path:
+                if Path(path) == ext_target and not kwargs.get("check_managed_dir", False):
+                    Path(path).write_text("CONCURRENT_PROCESS_FILE\n", encoding="utf-8")
+                    os.chmod(path, 0o600)
+                return real_save(path, client, **kwargs)  # type: ignore[arg-type]
+
+            with mock.patch("wg_setup.service.save_client_config_file", side_effect=racing_save):
+                with self.assertRaises(WgRollbackSucceededError) as rb_ctx:
+                    run_peer_add(
+                        ctx,
+                        PeerAddOptions(name="alice", output_path=ext_target, force=False),
+                    )
+            self.assertIsInstance(rb_ctx.exception.cause_error, ConflictError)
+            # Server config & clients/alice.conf rolled back, concurrent external file preserved!
+            self.assertEqual(read_secure_file(ctx.config_path), before_srv)
+            self.assertFalse(ctx.client_config_path("alice").exists())
+            self.assertTrue(ext_target.exists())
+            self.assertEqual(read_secure_file(ext_target), "CONCURRENT_PROCESS_FILE\n")
+
+    def test_m12_p2_27_execute_peer_qr_direct_guards_auto_install_and_root(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            client_text = (
+                f"[Interface]\nPrivateKey = {PEER1_PRIV}\nAddress = 10.8.0.2/32\n\n"
+                f"[Peer]\nPublicKey = {SERVER_PUB}\nAllowedIPs = 0.0.0.0/0\nEndpoint = 203.0.113.10:51820\n"
+            )
+
+            # (a) Missing qrencode + auto_install_deps=False -> Exit 3, zero apt-get calls.
+            runner_a = _standard_system_runner(qrencode_installed=False)
+            sys_a = _make_system_adapter(root, runner_a, is_root=True)
+            ctx_a = ExecutionContext.create(system=sys_a, stdout=io.StringIO(), stderr=io.StringIO())
+            prepared_false = PeerQrPrepared(
+                peer_name="alice",
+                client_config_path=ctx_a.client_config_path("alice"),
+                client_config_text=client_text,
+                qrencode_type="ASCII",
+                qrencode_installed=False,
+                missing_packages=["qrencode"],
+                dry_run=False,
+                auto_install_deps=False,
+            )
+            with self.assertRaises(WgEnvironmentError) as err_a:
+                execute_peer_qr(ctx_a, prepared_false)
+            self.assertEqual(err_a.exception.exit_code, ExitCode.ENV_ERROR)
+            self.assertFalse(any(c.args[0] == "apt-get" for c in runner_a.calls))
+
+            with self.assertRaises(WgEnvironmentError) as err_a2:
+                execute_peer_qr(ctx_a, prepared_false, PeerQrOptions(name="alice", auto_install_deps=False))
+            self.assertEqual(err_a2.exception.exit_code, ExitCode.ENV_ERROR)
+            self.assertFalse(any(c.args[0] == "apt-get" for c in runner_a.calls))
+
+            # (b) Missing qrencode + auto_install_deps=True + non-root -> Exit 3, zero apt-get calls.
+            runner_b = _standard_system_runner(qrencode_installed=False)
+            sys_b = _make_system_adapter(root, runner_b, is_root=False)
+            ctx_b = ExecutionContext.create(system=sys_b, stdout=io.StringIO(), stderr=io.StringIO())
+            prepared_true = PeerQrPrepared(
+                peer_name="alice",
+                client_config_path=ctx_b.client_config_path("alice"),
+                client_config_text=client_text,
+                qrencode_type="ASCII",
+                qrencode_installed=False,
+                missing_packages=["qrencode"],
+                dry_run=False,
+                auto_install_deps=True,
+            )
+            with self.assertRaises(WgEnvironmentError) as err_b:
+                execute_peer_qr(ctx_b, prepared_true, PeerQrOptions(name="alice", auto_install_deps=True))
+            self.assertEqual(err_b.exception.exit_code, ExitCode.ENV_ERROR)
+            self.assertFalse(any(c.args[0] == "apt-get" for c in runner_b.calls))
+
+    def test_m12_p2_28_init_route_conflicts_and_force_ignores_own_interface(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            runner = _standard_system_runner()
+            runner.set_response(
+                ["ip", "-4", "route", "show"],
+                CommandResult(
+                    ("ip", "-4", "route", "show"),
+                    0,
+                    "default via 192.0.2.1 dev eth0\n10.8.0.0/24 dev eth0 proto kernel scope link src 10.8.0.10\n",
+                    "",
+                ),
+            )
+            sys_adapter = _make_system_adapter(root, runner, is_root=True)
+            ctx = ExecutionContext.create(system=sys_adapter, stderr=io.StringIO(), non_interactive=True)
+            with self.assertRaises(ConflictError) as live_err:
+                run_init(ctx, InitOptions())
+            self.assertEqual(live_err.exception.exit_code, ExitCode.CONFLICT_ERROR)
+
+            dry_ctx = ExecutionContext.create(
+                dry_run=True,
+                system=sys_adapter,
+                stdout=io.StringIO(),
+                stderr=io.StringIO(),
+                non_interactive=True,
+            )
+            with self.assertRaises(ConflictError) as dry_err:
+                run_init(dry_ctx, InitOptions())
+            self.assertEqual(dry_err.exception.exit_code, ExitCode.CONFLICT_ERROR)
+
+        # init --force ignores routes on its own interface (wg0) for both IPv4 and IPv6.
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            runner = _standard_system_runner(iface_up=True, svc_enabled=True)
+            runner.set_response(
+                ["ip", "-4", "route", "show"],
+                CommandResult(
+                    ("ip", "-4", "route", "show"),
+                    0,
+                    "default via 192.0.2.1 dev eth0\n10.8.0.0/24 dev wg0 proto kernel scope link src 10.8.0.1\n",
+                    "",
+                ),
+            )
+            runner.set_response(
+                ["ip", "-6", "route", "show"],
+                CommandResult(
+                    ("ip", "-6", "route", "show"),
+                    0,
+                    "fd42:42:42::/64 dev wg0 proto kernel metric 256\n",
+                    "",
+                ),
+            )
+            sys_adapter = _make_system_adapter(root, runner, is_root=True)
+            ctx = ExecutionContext.create(system=sys_adapter, stderr=io.StringIO(), non_interactive=True)
+            _write_sample_server(ctx, endpoint="93.184.216.34", ipv6_subnet="fd42:42:42::/64")
+            res = run_init(ctx, InitOptions(enable_ipv6=True, force=True))
+            self.assertTrue(res.verified)
+            self.assertIsNotNone(res.archive_dir)
+
+    def test_m12_p2_28_init_force_was_up_rollbacks_and_exit6_matrix(self) -> None:
+        # 1. was_up=True, was_enabled=False -> clean rollback (Exit 5) runs systemctl start (not enable --now).
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            runner = _standard_system_runner(iface_up=True, svc_enabled=False)
+            runner.queue_responses(
+                ["wg", "show", "wg0"],
+                [
+                    CommandResult(("wg", "show", "wg0"), 0, "interface: wg0\n", ""),  # preflight: up
+                    CommandResult(("wg", "show", "wg0"), 1, "", ""),  # rollback check: down
+                ],
+            )
+            runner.set_response(["ip", "link", "show", "wg0"], CommandResult(("ip", "link", "show", "wg0"), 1, "", ""))
+            runner.set_response(
+                ["sysctl", "-p", str(root / "etc/sysctl.d/99-wg-setup.conf")],
+                CommandResult(("sysctl",), 1, "", "sysctl fail"),
+            )
+            sys_adapter = _make_system_adapter(root, runner, is_root=True)
+            ctx = ExecutionContext.create(system=sys_adapter, stderr=io.StringIO(), non_interactive=True)
+            _write_sample_server(ctx, endpoint="93.184.216.34", ipv6_subnet=None)
+            old_conf = read_secure_file(ctx.config_path)
+
+            with self.assertRaises(WgRollbackSucceededError) as rb_ctx:
+                run_init(ctx, InitOptions(force=True, subnet="10.11.0.0/24"))
+            self.assertEqual(rb_ctx.exception.exit_code, ExitCode.ROLLBACK_OK)
+            self.assertEqual(read_secure_file(ctx.config_path), old_conf)
+            calls = [c.args for c in runner.calls]
+            self.assertIn(("systemctl", "start", "wg-quick@wg0"), calls)
+            self.assertNotIn(("systemctl", "enable", "--now", "wg-quick@wg0"), calls)
+
+        # 2. was_up=True, was_enabled=True -> clean rollback (Exit 5) runs systemctl enable --now.
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            runner = _standard_system_runner(iface_up=True, svc_enabled=True)
+            runner.set_response(
+                ["sysctl", "-p", str(root / "etc/sysctl.d/99-wg-setup.conf")],
+                CommandResult(("sysctl",), 1, "", "sysctl fail"),
+            )
+            sys_adapter = _make_system_adapter(root, runner, is_root=True)
+            ctx = ExecutionContext.create(system=sys_adapter, stderr=io.StringIO(), non_interactive=True)
+            _write_sample_server(ctx, endpoint="93.184.216.34", ipv6_subnet=None)
+            old_conf = read_secure_file(ctx.config_path)
+
+            with self.assertRaises(WgRollbackSucceededError) as rb_ctx:
+                run_init(ctx, InitOptions(force=True, subnet="10.11.0.0/24"))
+            self.assertEqual(rb_ctx.exception.exit_code, ExitCode.ROLLBACK_OK)
+            self.assertEqual(read_secure_file(ctx.config_path), old_conf)
+            calls = [c.args for c in runner.calls]
+            self.assertIn(("systemctl", "disable", "--now", "wg-quick@wg0"), calls)
+            self.assertIn(("systemctl", "enable", "--now", "wg-quick@wg0"), calls)
+
+        # 3. was_up=True, was_enabled=True -> Exit 6 preserves both tx_snapshot_dir and archive_dir.
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            runner = _standard_system_runner(iface_up=True, svc_enabled=True)
+            runner.set_response(
+                ["systemctl", "enable", "--now", "wg-quick@wg0"],
+                CommandResult(("systemctl",), 1, "", "enable --now fail"),
+            )
+            sys_adapter = _make_system_adapter(root, runner, is_root=True)
+            stderr = io.StringIO()
+            ctx = ExecutionContext.create(system=sys_adapter, stderr=stderr, non_interactive=True)
+            _write_sample_server(ctx, endpoint="93.184.216.34", ipv6_subnet=None)
+
+            with self.assertRaises(WgRollbackFailedError) as rb_fail:
+                run_init(ctx, InitOptions(force=True))
+            self.assertEqual(rb_fail.exception.exit_code, ExitCode.ROLLBACK_FAILED)
+            self.assertIsNotNone(rb_fail.exception.snapshot_dir)
+            self.assertIsNotNone(rb_fail.exception.archive_dir)
+            assert rb_fail.exception.snapshot_dir is not None
+            assert rb_fail.exception.archive_dir is not None
+            self.assertTrue(rb_fail.exception.snapshot_dir.exists())
+            self.assertTrue(rb_fail.exception.archive_dir.exists())
+            self.assertIn(str(rb_fail.exception.snapshot_dir), stderr.getvalue())
+            self.assertIn(str(rb_fail.exception.archive_dir), stderr.getvalue())
+
+    def test_m12_p2_28_normal_failure_with_deferred_sigint_during_rollback(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            runner = _standard_system_runner()
+            sys_adapter = _make_system_adapter(root, runner, is_root=True)
+            ctx = ExecutionContext.create(
+                config_dir=sys_adapter.paths.default_config_dir,
+                system=sys_adapter,
+                stderr=io.StringIO(),
+                snapshot_base_dir=root / "snaps",
+            )
+            orig_handler = signal.getsignal(signal.SIGINT)
+
+            # 1. Execution failure + SIGINT during clean rollback -> Exit 130.
+            def body_clean_sigint(undo: UndoStack, snap: Path) -> None:
+                ensure_secure_dir(snap, mode=0o700)
+
+                def undo_ok() -> None:
+                    os.kill(os.getpid(), signal.SIGINT)
+
+                undo.record("step", "undo ok with sigint", undo_ok)
+                raise ExecutionError("normal execution failure")
+
+            with self.assertRaises(WgInterruptedError) as int_ctx:
+                _run_transaction(
+                    ctx,
+                    "sigint-clean",
+                    body_clean_sigint,
+                    config_dir_existed_before=False,
+                )
+            self.assertEqual(int_ctx.exception.exit_code, ExitCode.SIGINT)
+            self.assertIs(signal.getsignal(signal.SIGINT), orig_handler)
+            self.assertEqual(list((root / "snaps").iterdir()), [])
+
+            # 2. Execution failure + SIGINT during failed rollback -> Exit 6 takes priority over 130.
+            def body_fail_sigint(undo: UndoStack, snap: Path) -> None:
+                ensure_secure_dir(snap, mode=0o700)
+
+                def undo_bad() -> None:
+                    os.kill(os.getpid(), signal.SIGINT)
+                    raise ExecutionError("rollback hook broke")
+
+                undo.record("step", "undo fail with sigint", undo_bad)
+                raise ExecutionError("normal execution failure")
+
+            with self.assertRaises(WgRollbackFailedError) as rb_ctx:
+                _run_transaction(
+                    ctx,
+                    "sigint-fail",
+                    body_fail_sigint,
+                    config_dir_existed_before=False,
+                )
+            self.assertEqual(rb_ctx.exception.exit_code, ExitCode.ROLLBACK_FAILED)
+            self.assertIs(signal.getsignal(signal.SIGINT), orig_handler)
+            self.assertIsNotNone(rb_ctx.exception.snapshot_dir)
+            assert rb_ctx.exception.snapshot_dir is not None
+            self.assertTrue(rb_ctx.exception.snapshot_dir.exists())
+
+    def test_m12_p2_28_init_output_only_and_dry_run_system_mode_edges(self) -> None:
+        # 1. init --output-only happy path and verify_init failure rollback.
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            runner = _standard_system_runner(wg_installed=True)
+            sys_adapter = _make_system_adapter(root, runner, is_root=False)
+            stderr = io.StringIO()
+            ctx = ExecutionContext.create(
+                output_only=True,
+                system=sys_adapter,
+                stderr=stderr,
+                non_interactive=True,
+            )
+            res = run_init(ctx, InitOptions(endpoint="203.0.113.10", enable_firewall=True))
+            self.assertTrue(res.verified)
+            self.assertFalse(res.sysctl_applied)
+            self.assertFalse(res.firewall_applied)
+            self.assertFalse(res.service_started)
+            self.assertFalse(
+                any(c.args[0] in ("sysctl", "systemctl", "iptables", "ufw", "nft") for c in runner.calls)
+            )
+            self.assertFalse(any(c.args[:2] == ("wg", "show") for c in runner.calls))
+
+            # verify_init failure rollback cleans up files and newly created config_dir.
+            ctx_fail = ExecutionContext.create(
+                config_dir=root / "out-fail",
+                system=sys_adapter,
+                stderr=io.StringIO(),
+                non_interactive=True,
+            )
+            with mock.patch("wg_setup.service.verify_init", side_effect=ExecutionError("verify boom")):
+                with self.assertRaises(WgRollbackSucceededError) as rb_ctx:
+                    run_init(ctx_fail, InitOptions(endpoint="203.0.113.10"))
+            self.assertEqual(rb_ctx.exception.exit_code, ExitCode.ROLLBACK_OK)
+            self.assertFalse(ctx_fail.config_dir.exists())
+
+        # 2. --dry-run system mode: missing NAT tools, SSH-block Exit 4, validation Exit 2.
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            runner_nonat = _standard_system_runner(
+                wg_installed=False,
+                has_iptables=False,
+                has_ip6tables=False,
+                has_nft=False,
+                has_ufw=False,
+                ssh_ports=(22,),
+            )
+            sys_nonat = _make_system_adapter(root, runner_nonat, is_root=False, ssh_ports=(22,))
+            out = io.StringIO()
+            ctx_nonat = ExecutionContext.create(
+                dry_run=True,
+                system=sys_nonat,
+                stdout=out,
+                stderr=io.StringIO(),
+                non_interactive=True,
+            )
+            dry_res = run_init(ctx_nonat, InitOptions(endpoint="203.0.113.10"))
+            self.assertTrue(dry_res.dry_run)
+            self.assertIn("[DRY-RUN: requires NAT tool (iptables/ip6tables or nft)]", out.getvalue())
+
+            # SSH-block under --dry-run + --enable-firewall -> ConflictError Exit 4.
+            runner_nossh = _standard_system_runner(has_iptables=True, ssh_ports=())
+            sys_nossh = _make_system_adapter(root, runner_nossh, is_root=False, ssh_ports=())
+            sys_nossh.paths.sshd_config.unlink()
+            ctx_nossh = ExecutionContext.create(
+                dry_run=True,
+                system=sys_nossh,
+                stdout=io.StringIO(),
+                stderr=io.StringIO(),
+                non_interactive=True,
+                env={},
+            )
+            with self.assertRaises(ConflictError) as ssh_err:
+                run_init(ctx_nossh, InitOptions(endpoint="203.0.113.10", enable_firewall=True))
+            self.assertEqual(ssh_err.exception.exit_code, ExitCode.CONFLICT_ERROR)
+
+            # Validation errors under --dry-run -> ValidationError Exit 2.
+            with self.assertRaises(ValidationError) as v1:
+                run_init(ctx_nossh, InitOptions(endpoint="203.0.113.10", subnet="10.8.0.0/31"))
+            self.assertEqual(v1.exception.exit_code, ExitCode.USAGE_ERROR)
+            with self.assertRaises(ValidationError) as v2:
+                run_init(
+                    ctx_nossh,
+                    InitOptions(
+                        endpoint="203.0.113.10",
+                        tunnel_mode=TunnelMode.FULL,
+                        allowed_ips="192.168.1.0/24",
+                    ),
+                )
+            self.assertEqual(v2.exception.exit_code, ExitCode.USAGE_ERROR)
+
+    def test_m12_p2_28_peer_remove_output_only_no_wg_active_missing_wg_and_unmanaged_preservation(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            runner_nowg = _standard_system_runner(wg_installed=False, iface_up=False)
+            sys_nowg = _make_system_adapter(root, runner_nowg, is_root=False)
+            ctx = ExecutionContext.create(
+                config_dir=root / "cfg",
+                system=sys_nowg,
+                stdout=io.StringIO(),
+                stderr=io.StringIO(),
+                non_interactive=True,
+            )
+            unmanaged_raw = [
+                "[Peer]",
+                "# manual friend comment",
+                f"PublicKey = {UNMANAGED_PUB}",
+                "AllowedIPs = 10.8.0.99/32",
+                "PersistentKeepalive = 15",
+            ]
+            _write_sample_server(
+                ctx,
+                endpoint="203.0.113.10",
+                ipv6_subnet=None,
+                peers=[
+                    PeerConfig(
+                        public_key=UNMANAGED_PUB,
+                        managed=False,
+                        allowed_ips=["10.8.0.99/32"],
+                        raw_lines=unmanaged_raw,
+                    ),
+                    PeerConfig(
+                        public_key=PEER1_PUB,
+                        name="alice",
+                        managed=True,
+                        allowed_ips=["10.8.0.2/32"],
+                    ),
+                ],
+            )
+            (ctx.clients_dir / "alice.conf").write_text(f"[Interface]\nPrivateKey = {PEER1_PRIV}\n", encoding="utf-8")
+            os.chmod(ctx.clients_dir / "alice.conf", 0o600)
+
+            rem = run_peer_remove(ctx, PeerRemoveOptions(name="alice", yes=True))
+            self.assertTrue(rem.verified)
+            self.assertFalse(rem.syncconf_applied)
+            self.assertFalse(ctx.client_config_path("alice").exists())
+            updated_text = read_secure_file(ctx.config_path)
+            for line in unmanaged_raw:
+                self.assertIn(line, updated_text)
+            self.assertNotIn("alice", updated_text)
+
+            # Explicit --output-only on system config_dir also succeeds without wg.
+            ctx_exp = ExecutionContext.create(
+                output_only=True,
+                system=sys_nowg,
+                stdout=io.StringIO(),
+                stderr=io.StringIO(),
+                non_interactive=True,
+            )
+            _write_sample_server(
+                ctx_exp,
+                endpoint="203.0.113.10",
+                ipv6_subnet=None,
+                peers=[
+                    PeerConfig(
+                        public_key=UNMANAGED_PUB,
+                        managed=False,
+                        allowed_ips=["10.8.0.99/32"],
+                        raw_lines=unmanaged_raw,
+                    ),
+                    PeerConfig(
+                        public_key=PEER1_PUB,
+                        name="alice",
+                        managed=True,
+                        allowed_ips=["10.8.0.2/32"],
+                    ),
+                ],
+            )
+            rem_exp = run_peer_remove(ctx_exp, PeerRemoveOptions(name="alice", yes=True))
+            self.assertTrue(rem_exp.verified)
+            self.assertFalse(rem_exp.syncconf_applied)
+            updated_exp = read_secure_file(ctx_exp.config_path)
+            for line in unmanaged_raw:
+                self.assertIn(line, updated_exp)
+
+        # System mode with active interface + missing wg -> WgEnvironmentError Exit 3.
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            runner_up_nowg = _standard_system_runner(wg_installed=False, iface_up=True)
+            sys_up = _make_system_adapter(root, runner_up_nowg, is_root=True)
+            ctx_sys = ExecutionContext.create(system=sys_up, stderr=io.StringIO(), non_interactive=True)
+            _write_sample_server(
+                ctx_sys,
+                endpoint="203.0.113.10",
+                ipv6_subnet=None,
+                peers=[PeerConfig(public_key=PEER1_PUB, name="alice", managed=True, allowed_ips=["10.8.0.2/32"])],
+            )
+            with self.assertRaises(WgEnvironmentError) as env_ctx:
+                run_peer_remove(ctx_sys, PeerRemoveOptions(name="alice", yes=True))
+            self.assertEqual(env_ctx.exception.exit_code, ExitCode.ENV_ERROR)
+
+    def test_m12_p2_28_peer_add_auto_install_deps_modes(self) -> None:
+        # 1. Non-system --config-dir blocks apt-get even with --auto-install-deps -> Exit 3.
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            runner = _standard_system_runner(wg_installed=False, qrencode_installed=False)
+            sys_adapter = _make_system_adapter(root, runner, is_root=True)
+            ctx_ns = ExecutionContext.create(
+                config_dir=root / "non-sys",
+                system=sys_adapter,
+                stderr=io.StringIO(),
+                non_interactive=True,
+            )
+            _write_sample_server(ctx_ns, endpoint="203.0.113.10", ipv6_subnet=None)
+            with self.assertRaises(WgEnvironmentError) as err_ns:
+                run_peer_add(ctx_ns, PeerAddOptions(name="alice", auto_install_deps=True))
+            self.assertEqual(err_ns.exception.exit_code, ExitCode.ENV_ERROR)
+            self.assertFalse(any(c.args[0] == "apt-get" for c in runner.calls))
+
+            # 2. --dry-run --auto-install-deps in system mode makes zero apt-get calls -> Exit 0.
+            ctx_dry = ExecutionContext.create(
+                dry_run=True,
+                system=sys_adapter,
+                stdout=io.StringIO(),
+                stderr=io.StringIO(),
+                non_interactive=True,
+            )
+            _write_sample_server(ctx_dry, endpoint="203.0.113.10", ipv6_subnet=None)
+            dry_res = run_peer_add(ctx_dry, PeerAddOptions(name="alice", qr=True, auto_install_deps=True))
+            self.assertTrue(dry_res.dry_run)
+            self.assertFalse(any(c.args[0] == "apt-get" for c in runner.calls))
+
+            # 3. System mode installs at Execute start and leaves [NOT TOUCHED] on rollback.
+            runner.set_response(
+                ["apt-get", "install", "-y", "-qq", "wireguard-tools", "qrencode"],
+                CommandResult(("apt-get",), 0, "Installed wireguard-tools and qrencode\n", ""),
+            )
+            runner.set_response(["qrencode", "-t", "ASCII"], CommandResult(("qrencode",), 1, "", "qr fail"))
+            stderr_sys = io.StringIO()
+            ctx_sys = ExecutionContext.create(
+                system=sys_adapter,
+                stdout=io.StringIO(),
+                stderr=stderr_sys,
+                non_interactive=True,
+            )
+            opts = PeerAddOptions(name="alice", qr=True, qr_format=QrFormat.ASCII, auto_install_deps=True)
+            pre = preflight_peer_add(ctx_sys, opts)
+            plan = build_peer_add_plan(ctx_sys, opts, pre)
+            self.assertIn("install_deps", [s.step_id for s in plan.execution_plan.steps])
+            self.assertFalse(any(c.args[0] == "apt-get" for c in runner.calls))
+
+            with self.assertRaises(WgRollbackSucceededError) as rb_ctx:
+                execute_peer_add(ctx_sys, opts, pre, plan)
+            self.assertEqual(len([c for c in runner.calls if c.args[0] == "apt-get"]), 2)
+            self.assertIn("Installed wireguard-tools and qrencode", stderr_sys.getvalue())
+            self.assertIn("[NOT TOUCHED] Installed packages retained:", stderr_sys.getvalue())
+            self.assertTrue(any(cp.status == UndoStatus.NOT_TOUCHED for cp in rb_ctx.exception.checkpoints))
+
+    def test_m12_p2_28_peer_add_ssot_policies_and_conflict_errors(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            runner = _standard_system_runner()
+            sys_adapter = _make_system_adapter(root, runner, is_root=False)
+            ctx_uninit = ExecutionContext.create(
+                config_dir=root / "empty-cfg",
+                system=sys_adapter,
+                stderr=io.StringIO(),
+                non_interactive=True,
+            )
+            # Uninitialized server -> ConflictError Exit 4.
+            with self.assertRaises(ConflictError) as uninit_err:
+                run_peer_add(ctx_uninit, PeerAddOptions(name="alice"))
+            self.assertEqual(uninit_err.exception.exit_code, ExitCode.CONFLICT_ERROR)
+
+            # split SSOT inheritance, multi-CIDR CSV, use_psk=False, keepalive=0.
+            ctx = ExecutionContext.create(
+                config_dir=root / "split-cfg",
+                system=sys_adapter,
+                stderr=io.StringIO(),
+                non_interactive=True,
+            )
+            _write_sample_server(
+                ctx,
+                tunnel_mode=TunnelMode.SPLIT,
+                allowed_ips=["10.8.0.0/24", "192.168.50.0/24"],
+                dns=None,
+                endpoint="203.0.113.10",
+                ipv6_subnet=None,
+                use_psk=False,
+            )
+            res_inherit = run_peer_add(ctx, PeerAddOptions(name="alice", keepalive=0))
+            self.assertEqual(res_inherit.client_config.allowed_ips, ["10.8.0.0/24", "192.168.50.0/24"])
+            self.assertIsNone(res_inherit.peer_config.preshared_key)
+            self.assertEqual(res_inherit.client_config.persistent_keepalive, 0)
+            self.assertFalse(any(c.args == ("wg", "genpsk") for c in runner.calls))
+            alice_conf = read_secure_file(ctx.client_config_path("alice"))
+            self.assertNotIn("PresharedKey", alice_conf)
+            self.assertNotIn("PersistentKeepalive", alice_conf)
+
+            # Duplicate peer -> ConflictError Exit 4.
+            with self.assertRaises(ConflictError) as dup_err:
+                run_peer_add(ctx, PeerAddOptions(name="alice"))
+            self.assertEqual(dup_err.exception.exit_code, ExitCode.CONFLICT_ERROR)
+
+            # Multi-CIDR CSV override.
+            res_csv = run_peer_add(
+                ctx,
+                PeerAddOptions(name="bob", allowed_ips="172.16.0.0/16,192.168.10.0/24"),
+            )
+            self.assertEqual(
+                res_csv.client_config.allowed_ips,
+                ["10.8.0.0/24", "172.16.0.0/16", "192.168.10.0/24"],
+            )
+
+            # IP exhaustion on /30 subnet -> ConflictError Exit 4.
+            ctx_small = ExecutionContext.create(
+                config_dir=root / "small-cfg",
+                system=sys_adapter,
+                stderr=io.StringIO(),
+                non_interactive=True,
+            )
+            ensure_secure_dir(ctx_small.config_dir, mode=0o700)
+            ensure_secure_dir(ctx_small.clients_dir, mode=0o700)
+            save_server_config_file(
+                ctx_small.config_path,
+                ServerConfig(
+                    interface_name="wg0",
+                    addresses=["10.8.0.1/30"],
+                    listen_port=51820,
+                    private_key=SERVER_PRIV,
+                    metadata=ServerMetadata(
+                        endpoint="203.0.113.10",
+                        client_dir=str(ctx_small.clients_dir),
+                        allowed_ips=["0.0.0.0/0"],
+                    ),
+                    peers=[PeerConfig(public_key=PEER1_PUB, name="first", managed=True, allowed_ips=["10.8.0.2/32"])],
+                ),
+            )
+            with self.assertRaises(ConflictError) as exh_err:
+                run_peer_add(ctx_small, PeerAddOptions(name="second"))
+            self.assertEqual(exh_err.exception.exit_code, ExitCode.CONFLICT_ERROR)
+
+    def test_m12_p2_28_peer_show_qr_and_list_remaining_edges(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            runner_nowg = _standard_system_runner(wg_installed=False, qrencode_installed=False)
+            sys_nowg = _make_system_adapter(root, runner_nowg, is_root=True)
+            ctx_cfg = ExecutionContext.create(
+                config_dir=root / "cfg",
+                system=sys_nowg,
+                stdout=io.StringIO(),
+                stderr=io.StringIO(),
+            )
+            _write_sample_server(
+                ctx_cfg,
+                endpoint="203.0.113.10",
+                ipv6_subnet=None,
+                peers=[
+                    PeerConfig(
+                        public_key=PEER1_PUB,
+                        name="alice",
+                        managed=True,
+                        preshared_key=PEER1_PSK,
+                        allowed_ips=["10.8.0.2/32"],
+                    ),
+                    PeerConfig(
+                        public_key=PEER2_PUB,
+                        name="bob",
+                        managed=True,
+                        allowed_ips=["10.8.0.3/32"],
+                    ),
+                    PeerConfig(
+                        public_key=UNMANAGED_PUB,
+                        managed=False,
+                        allowed_ips=["10.8.0.9/32"],
+                        raw_lines=["[Peer]", f"PublicKey = {UNMANAGED_PUB}", "AllowedIPs = 10.8.0.9/32"],
+                    ),
+                ],
+            )
+            (ctx_cfg.clients_dir / "alice.conf").write_text(
+                f"[Interface]\nPrivateKey = {PEER1_PRIV}\nAddress = 10.8.0.2/32\n\n"
+                f"[Peer]\nPublicKey = {SERVER_PUB}\nPresharedKey = {PEER1_PSK}\nAllowedIPs = 0.0.0.0/0\nEndpoint = 203.0.113.10:51820\n",
+                encoding="utf-8",
+            )
+            os.chmod(ctx_cfg.clients_dir / "alice.conf", 0o600)
+
+            # 1. peer show --reveal-secrets --dry-run MUST output masked text, never plaintext!
+            dry_out = io.StringIO()
+            ctx_dry = ExecutionContext.create(
+                config_dir=root / "cfg",
+                dry_run=True,
+                system=sys_nowg,
+                stdout=dry_out,
+                stderr=io.StringIO(),
+            )
+            shown_dry = run_peer_show(ctx_dry, "alice", reveal_secrets=True)
+            self.assertIn(f"PrivateKey = {REDACTED_VALUE}", shown_dry)
+            self.assertIn(f"PresharedKey = {REDACTED_VALUE}", shown_dry)
+            _assert_no_secrets(self, dry_out.getvalue(), PEER1_PRIV, PEER1_PSK)
+
+            prep = prepare_peer_show(ctx_dry, "alice", reveal_secrets=False)
+            rendered_dry = render_peer_show(ctx_dry, prep, reveal_secrets=True)
+            self.assertIn(f"PrivateKey = {REDACTED_VALUE}", rendered_dry)
+            _assert_no_secrets(self, rendered_dry, PEER1_PRIV, PEER1_PSK)
+
+            # 2. Unstored-key peer show with missing wg: Exit 3 live vs <DRY_RUN_SERVER_PUBLIC_KEY> dry-run.
+            with self.assertRaises(WgEnvironmentError) as show_wg_err:
+                run_peer_show(ctx_cfg, "bob")
+            self.assertEqual(show_wg_err.exception.exit_code, ExitCode.ENV_ERROR)
+
+            dry_unstored = run_peer_show(ctx_dry, "bob")
+            self.assertIn(f"PublicKey = {DRY_RUN_SERVER_PUBLIC_KEY_PLACEHOLDER}", dry_unstored)
+            self.assertIn(f"PrivateKey = {NOT_STORED_SECRET_VALUE}", dry_unstored)
+
+            # 3. peer qr unregistered/unmanaged/orphan & unstored-key -> ConflictError Exit 4.
+            with self.assertRaises(ConflictError) as qr_unknown:
+                run_peer_qr(ctx_cfg, PeerQrOptions(name="unknown"))
+            self.assertEqual(qr_unknown.exception.exit_code, ExitCode.CONFLICT_ERROR)
+
+            (ctx_cfg.clients_dir / "ghost.conf").write_text(
+                f"[Interface]\nPrivateKey = {PEER2_PRIV}\n",
+                encoding="utf-8",
+            )
+            os.chmod(ctx_cfg.clients_dir / "ghost.conf", 0o600)
+            with self.assertRaises(ConflictError) as qr_orphan:
+                run_peer_qr(ctx_cfg, PeerQrOptions(name="ghost"))
+            self.assertEqual(qr_orphan.exception.exit_code, ExitCode.CONFLICT_ERROR)
+
+            with self.assertRaises(ConflictError) as qr_unstored:
+                run_peer_qr(ctx_cfg, PeerQrOptions(name="bob"))
+            self.assertEqual(qr_unstored.exception.exit_code, ExitCode.CONFLICT_ERROR)
+
+            # 4. peer qr system-mode --dry-run --auto-install-deps: zero apt-get, empty stderr.
+            sys_out, sys_err = io.StringIO(), io.StringIO()
+            ctx_sys_dry = ExecutionContext.create(
+                dry_run=True,
+                system=sys_nowg,
+                stdout=sys_out,
+                stderr=sys_err,
+            )
+            _write_sample_server(
+                ctx_sys_dry,
+                endpoint="203.0.113.10",
+                ipv6_subnet=None,
+                peers=[PeerConfig(public_key=PEER1_PUB, name="alice", managed=True, allowed_ips=["10.8.0.2/32"])],
+            )
+            (ctx_sys_dry.clients_dir / "alice.conf").write_text(
+                f"[Interface]\nPrivateKey = {PEER1_PRIV}\nAddress = 10.8.0.2/32\n\n"
+                f"[Peer]\nPublicKey = {SERVER_PUB}\nAllowedIPs = 0.0.0.0/0\nEndpoint = 203.0.113.10:51820\n",
+                encoding="utf-8",
+            )
+            os.chmod(ctx_sys_dry.clients_dir / "alice.conf", 0o600)
+            qr_sys_dry = run_peer_qr(ctx_sys_dry, PeerQrOptions(name="alice", auto_install_deps=True))
+            self.assertTrue(qr_sys_dry.dry_run)
+            self.assertEqual(sys_err.getvalue(), "")
+            self.assertFalse(any(c.args[0] == "apt-get" for c in runner_nowg.calls))
+            self.assertIn("[DRY-RUN: requires qrencode]", sys_out.getvalue())
+
+            # 5. peer list ignores symlink and non-regular .conf entries in clients/ safely.
+            os.symlink(ctx_cfg.clients_dir / "alice.conf", ctx_cfg.clients_dir / "bob.conf")
+            (ctx_cfg.clients_dir / "dir.conf").mkdir()
+            list_out, list_err = io.StringIO(), io.StringIO()
+            ctx_list = ExecutionContext.create(
+                config_dir=root / "cfg",
+                system=sys_nowg,
+                stdout=list_out,
+                stderr=list_err,
+            )
+            list_res = run_peer_list(ctx_list)
+            bob_row = next(r for r in list_res.rows if r.name == "bob")
+            self.assertFalse(bob_row.key_stored)
+            self.assertIn("Ignored unsafe non-regular client config entry/entries", list_err.getvalue())
+            self.assertIn("bob.conf", list_err.getvalue())
+            self.assertIn("dir.conf", list_err.getvalue())
 
 
 if __name__ == "__main__":

@@ -12,6 +12,7 @@ from pathlib import Path
 import stat
 import tempfile
 import unittest
+from unittest import mock
 
 from wg_setup.config import load_server_config_file, save_client_config_file, save_server_config_file
 from wg_setup.crypto import ensure_secure_dir, read_secure_file
@@ -309,18 +310,33 @@ def _standard_runner(
     }
     runner = MockRunner(which_map=which_map, default_returncode=0)
 
+    key_pairs = [
+        (PEER2_PRIV, PEER2_PUB),
+        (_key(10), _key(11)),
+        (_key(12), _key(13)),
+    ]
+    priv_to_pub = {
+        SERVER_PRIV: SERVER_PUB,
+        PEER1_PRIV: PEER1_PUB,
+        **{priv: pub for priv, pub in key_pairs},
+    }
+    genkey_idx = [0]
+
     def handle_wg_genkey(_args: tuple[str, ...], **_kw: object) -> CommandResult:
-        return CommandResult(("wg", "genkey"), 0, f"{PEER1_PRIV}\n", "")
+        idx = genkey_idx[0]
+        genkey_idx[0] += 1
+        if idx < len(key_pairs):
+            priv = key_pairs[idx][0]
+        else:
+            priv = _key(20 + idx * 2)
+            priv_to_pub[priv] = _key(21 + idx * 2)
+        return CommandResult(("wg", "genkey"), 0, f"{priv}\n", "")
 
     def handle_wg_pubkey(
         _args: tuple[str, ...], *, input_text: str | None = None, **_kw: object
     ) -> CommandResult:
         key = (input_text or "").strip()
-        if key == SERVER_PRIV:
-            return CommandResult(("wg", "pubkey"), 0, f"{SERVER_PUB}\n", "")
-        if key == PEER2_PRIV:
-            return CommandResult(("wg", "pubkey"), 0, f"{PEER2_PUB}\n", "")
-        return CommandResult(("wg", "pubkey"), 0, f"{PEER1_PUB}\n", "")
+        return CommandResult(("wg", "pubkey"), 0, f"{priv_to_pub.get(key, PEER1_PUB)}\n", "")
 
     def handle_wg_genpsk(_args: tuple[str, ...], **_kw: object) -> CommandResult:
         return CommandResult(("wg", "genpsk"), 0, f"{PEER1_PSK}\n", "")
@@ -464,6 +480,10 @@ def _standard_runner(
         CommandResult(("ufw", "status"), 0, "Status: inactive\n", ""),
     )
     runner.set_response(
+        ["ufw", "--version"],
+        CommandResult(("ufw", "--version"), 0, "ufw 0.36.2\n", ""),
+    )
+    runner.set_response(
         ["systemctl", "is-active", "--quiet", "nftables"],
         CommandResult(("systemctl", "is-active", "--quiet", "nftables"), 3, "", ""),
     )
@@ -512,6 +532,7 @@ def _write_sample_server(
     tunnel_mode: TunnelMode = TunnelMode.FULL,
     allowed_ips: list[str] | None = None,
     dns: list[str] | None = None,
+    store_client_key: bool = True,
     with_peer: bool = False,
     store_peer_key: bool = True,
     with_unmanaged: bool = False,
@@ -571,7 +592,7 @@ def _write_sample_server(
             client_dir=str(ctx.clients_dir),
             use_psk=True,
             keepalive=25,
-            store_client_key=True,
+            store_client_key=store_client_key,
             ipv6_subnet=None,
         ),
         peers=peers,
@@ -1228,8 +1249,9 @@ class TestInteractivePeerFlows(unittest.TestCase):
             )
             res_plain = run_interactive_peer_add(ctx_plain, io=io_plain)
             self.assertIsNotNone(res_plain)
-            self.assertIn(f"PrivateKey = {PEER1_PRIV}", out_plain.getvalue())
-            self.assertNotIn(PEER1_PRIV, err_plain.getvalue())
+            carol_priv = _key(10)
+            self.assertIn(f"PrivateKey = {carol_priv}", out_plain.getvalue())
+            self.assertNotIn(carol_priv, err_plain.getvalue())
             self.assertFalse(ctx_plain.client_config_path("carol").exists())
 
     def test_peer_remove_show_and_qr_interactive_flows(self) -> None:
@@ -1512,6 +1534,635 @@ class TestStandaloneInteractiveMenu(unittest.TestCase):
             )
             self.assertEqual(run_interactive_menu(ctx_rec, io=io_rec), ExitCode.OK)
             self.assertIn("[ERR] Missing required command 'qrencode'", err_rec.getvalue())
+
+
+class TestM12PromptsAuditRegressions(unittest.TestCase):
+    def test_m12_p1_04_inherited_no_store_client_key_explicit_delivery_and_qrencode_fallback(
+        self,
+    ) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            # 1) System mode: # WG_SETUP_STORE_CLIENT_KEY=false + PeerAddOverrides(name="bob", qr=True)
+            #    with missing qrencode -> key-loss warning + one-time [1]..[4] alternatives.
+            runner_sys = _standard_runner(qrencode_installed=False)
+            sys_root = _make_system_adapter(root / "sys", runner_sys, is_root=True)
+            err_sys = io.StringIO()
+            ctx_sys = ExecutionContext.create(system=sys_root, stdout=io.StringIO(), stderr=err_sys)
+            _write_sample_server(ctx_sys, store_client_key=False)
+
+            io_abort = PromptIO(
+                stdin=io.StringIO("Y\n4\n"),
+                stdout=ctx_sys.stdout,
+                stderr=err_sys,
+                stdin_is_tty=True,
+                stdout_is_tty=True,
+            )
+            with self.assertRaises(ConflictError):
+                run_interactive_peer_add(
+                    ctx_sys,
+                    overrides=PeerAddOverrides(name="bob", qr=True),
+                    io=io_abort,
+                    from_menu=False,
+                )
+            sys_err_text = err_sys.getvalue()
+            self.assertIn(
+                "[WARN] Client PrivateKey will NOT be saved on the server.",
+                sys_err_text,
+            )
+            self.assertIn("[1] Install qrencode via apt-get", sys_err_text)
+            self.assertIn("[2] Switch to one-time file (--output <path>, 0600)", sys_err_text)
+            self.assertIn("[3] Switch to one-time plaintext to stdout", sys_err_text)
+            self.assertIn("[4] Abort", sys_err_text)
+            self.assertNotIn("Switch to file-only save (0600)", sys_err_text)
+            self.assertFalse(ctx_sys.client_config_path("bob").exists())
+
+            # 2) Non-system --config-dir: # WG_SETUP_STORE_CLIENT_KEY=false + PeerAddOverrides(name="bob", qr=True)
+            #    with missing qrencode -> key-loss warning + one-time [1]..[3] without apt-get!
+            runner_ns = _standard_runner(qrencode_installed=False)
+            sys_ns = _make_system_adapter(root / "ns-host", runner_ns, is_root=False)
+            ns_dir = root / "ns-wg"
+            out_ns = io.StringIO()
+            err_ns = io.StringIO()
+            ctx_ns = ExecutionContext.create(
+                config_dir=ns_dir,
+                system=sys_ns,
+                stdout=out_ns,
+                stderr=err_ns,
+            )
+            _write_sample_server(ctx_ns, store_client_key=False)
+
+            io_ns = PromptIO(
+                stdin=io.StringIO("Y\n2\ny\ny\n"),
+                stdout=out_ns,
+                stderr=err_ns,
+                stdin_is_tty=True,
+                stdout_is_tty=True,
+            )
+            res_ns = run_interactive_peer_add(
+                ctx_ns,
+                overrides=PeerAddOverrides(name="bob", qr=True),
+                io=io_ns,
+            )
+            self.assertIsNotNone(res_ns)
+            ns_err_text = err_ns.getvalue()
+            self.assertIn(
+                "[WARN] Client PrivateKey will NOT be saved on the server.",
+                ns_err_text,
+            )
+            self.assertIn("[1] Switch to one-time file (--output <path>, 0600)", ns_err_text)
+            self.assertIn("[2] Switch to one-time plaintext to stdout", ns_err_text)
+            self.assertIn("[3] Abort", ns_err_text)
+            self.assertNotIn("apt-get", ns_err_text)
+            self.assertIn("PrivateKey =", out_ns.getvalue())
+            self.assertFalse(ctx_ns.client_config_path("bob").exists())
+
+            # 3) Explicit output_path / print_stdout with inherited store_client_key=False also warns.
+            ext_dir = ensure_secure_dir(root / "exports", mode=0o700)
+            ext_file = ext_dir / "carol.conf"
+            err_out = io.StringIO()
+            ctx_out = ExecutionContext.create(
+                config_dir=ns_dir,
+                system=sys_ns,
+                stdout=io.StringIO(),
+                stderr=err_out,
+            )
+            io_out = PromptIO(
+                stdin=io.StringIO("Y\ny\n"),
+                stdout=ctx_out.stdout,
+                stderr=err_out,
+                stdin_is_tty=True,
+                stdout_is_tty=True,
+            )
+            res_out = run_interactive_peer_add(
+                ctx_out,
+                overrides=PeerAddOverrides(name="carol", output_path=ext_file),
+                io=io_out,
+            )
+            self.assertIsNotNone(res_out)
+            self.assertIn(
+                "[WARN] Client PrivateKey will NOT be saved on the server.",
+                err_out.getvalue(),
+            )
+            self.assertTrue(ext_file.exists())
+            self.assertFalse(ctx_out.client_config_path("carol").exists())
+
+            out_std = io.StringIO()
+            err_std = io.StringIO()
+            ctx_std = ExecutionContext.create(
+                config_dir=ns_dir,
+                system=sys_ns,
+                stdout=out_std,
+                stderr=err_std,
+            )
+            io_std = PromptIO(
+                stdin=io.StringIO("Y\ny\n"),
+                stdout=out_std,
+                stderr=err_std,
+                stdin_is_tty=True,
+                stdout_is_tty=True,
+            )
+            res_std = run_interactive_peer_add(
+                ctx_std,
+                overrides=PeerAddOverrides(name="dave", print_stdout=True),
+                io=io_std,
+            )
+            self.assertIsNotNone(res_std)
+            self.assertIn(
+                "[WARN] Client PrivateKey will NOT be saved on the server.",
+                err_std.getvalue(),
+            )
+            self.assertIn("PrivateKey =", out_std.getvalue())
+            self.assertFalse(ctx_std.client_config_path("dave").exists())
+
+    def test_m12_p2_29_reinit_from_menu_force_default_and_precondition_before_inspect(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            # (a) reinit_from_menu=True with overrides=None ignores wg0's own route & archives.
+            runner = _standard_runner(iface_up=True, svc_enabled=True)
+            runner.set_response(
+                ["ip", "-4", "route", "show"],
+                CommandResult(
+                    ("ip", "-4", "route", "show"),
+                    0,
+                    "default via 192.0.2.1 dev eth0\n10.8.0.0/24 dev wg0 proto kernel scope link\n",
+                    "",
+                ),
+            )
+            sys_root = _make_system_adapter(root / "reinit", runner, is_root=True)
+            out = io.StringIO()
+            err = io.StringIO()
+            ctx = ExecutionContext.create(system=sys_root, stdout=out, stderr=err)
+            _write_sample_server(ctx, with_peer=True)
+
+            # endpoint(default), port(default), v4(default 10.8.0.0/24!), ipv6(N),
+            # full(1), dns(default), preset(Y), firewall(1), confirm(y), first peer(n)
+            answers = "\n\n\nn\n1\n\nY\n1\ny\nn\n"
+            io_obj = PromptIO(
+                stdin=io.StringIO(answers),
+                stdout=out,
+                stderr=err,
+                stdin_is_tty=True,
+                stdout_is_tty=True,
+            )
+            res = run_interactive_init(
+                ctx,
+                overrides=None,
+                io=io_obj,
+                from_menu=True,
+                reinit_from_menu=True,
+            )
+            self.assertIsNotNone(res)
+            assert res is not None
+            self.assertIsNotNone(res.archive_dir)
+            self.assertNotIn("Existing server config found", err.getvalue())
+            self.assertNotIn("conflicts with existing host route", err.getvalue())
+
+            # (b) is_root=False on 0700 system config_dir raises WgEnvironmentError (Exit 3)
+            #     BEFORE _inspect_regular_file_state or any prompt!
+            sys_nonroot = _make_system_adapter(root / "nonroot", _standard_runner(), is_root=False)
+            ensure_secure_dir(sys_nonroot.paths.default_config_dir, mode=0o700)
+            err_nr = io.StringIO()
+            ctx_nr = ExecutionContext.create(system=sys_nonroot, stdout=io.StringIO(), stderr=err_nr)
+            io_nr = PromptIO(
+                stdin=io.StringIO("2\n"),
+                stdout=ctx_nr.stdout,
+                stderr=err_nr,
+                stdin_is_tty=True,
+                stdout_is_tty=True,
+            )
+            with mock.patch(
+                "wg_setup.prompts._inspect_regular_file_state",
+                side_effect=AssertionError("must not inspect config_path before require_root"),
+            ):
+                with self.assertRaises(WgEnvironmentError) as nr_exc:
+                    run_interactive_init(ctx_nr, io=io_nr)
+            self.assertEqual(nr_exc.exception.exit_code, ExitCode.ENV_ERROR)
+            self.assertEqual(err_nr.getvalue(), "")
+
+    def test_m12_p2_30_chained_first_peer_fatal_propagation_vs_recoverable(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            runner = _standard_runner()
+            sys_adapter = _make_system_adapter(root, runner, is_root=False)
+
+            for idx, (exc_to_raise, expect_intact) in enumerate(
+                [
+                    (WgRollbackFailedError("rb failed"), False),
+                    (KeyboardInterrupt(), False),
+                    (ExecutionError("recoverable"), True),
+                ]
+            ):
+                cfg_dir = root / f"init-{idx}"
+                out = io.StringIO()
+                err = io.StringIO()
+                ctx = ExecutionContext.create(
+                    config_dir=cfg_dir,
+                    system=sys_adapter,
+                    stdout=out,
+                    stderr=err,
+                )
+                io_obj = PromptIO(
+                    stdin=io.StringIO("vpn.example.com\n\n\nn\n1\n\nY\ny\ny\n"),
+                    stdout=out,
+                    stderr=err,
+                    stdin_is_tty=True,
+                    stdout_is_tty=True,
+                )
+                with mock.patch("wg_setup.prompts.run_interactive_peer_add", side_effect=exc_to_raise):
+                    with self.assertRaises(type(exc_to_raise)):
+                        run_interactive_init(ctx, io=io_obj)
+                if expect_intact:
+                    self.assertIn("[INFO] Server initialization remains intact.", err.getvalue())
+                else:
+                    self.assertNotIn("Server initialization remains intact", err.getvalue())
+
+            # User canceling first peer (peer_res is None) returns InitResult cleanly.
+            cfg_skip = root / "init-skip"
+            out_skip = io.StringIO()
+            err_skip = io.StringIO()
+            ctx_skip = ExecutionContext.create(
+                config_dir=cfg_skip,
+                system=sys_adapter,
+                stdout=out_skip,
+                stderr=err_skip,
+            )
+            io_skip = PromptIO(
+                stdin=io.StringIO("vpn.example.com\n\n\nn\n1\n\nY\ny\ny\n"),
+                stdout=out_skip,
+                stderr=err_skip,
+                stdin_is_tty=True,
+                stdout_is_tty=True,
+            )
+            with mock.patch("wg_setup.prompts.run_interactive_peer_add", return_value=None):
+                res_skip = run_interactive_init(ctx_skip, io=io_skip)
+            self.assertIsNotNone(res_skip)
+            self.assertIn(
+                "[INFO] First peer setup skipped. Server initialization remains intact.",
+                err_skip.getvalue(),
+            )
+
+    def test_m12_p2_31_prompt_io_dynamic_tracked_secret_and_eof_reset(self) -> None:
+        class _TwoPhaseStream:
+            def __init__(self) -> None:
+                self._reads = ["", "after-eof\n"]
+
+            def readline(self) -> str:
+                if self._reads:
+                    return self._reads.pop(0)
+                return ""
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            sys_adapter = _make_system_adapter(root, _standard_runner())
+            out = io.StringIO()
+            err = io.StringIO()
+            ctx = ExecutionContext.create(system=sys_adapter, stdout=out, stderr=err)
+            io_obj = PromptIO.from_context(
+                ctx,
+                stdin=_TwoPhaseStream(),  # type: ignore[arg-type]
+                stdin_is_tty=True,
+                stdout_is_tty=True,
+            )
+            # Track secret AFTER PromptIO.from_context(ctx) and verify dynamic redaction.
+            ctx.track_secret(SERVER_PRIV)
+            io_obj.write_err(f"Unexpected token {SERVER_PRIV} leaked")
+            self.assertNotIn(SERVER_PRIV, err.getvalue())
+            self.assertIn(REDACTED_VALUE, err.getvalue())
+
+            # First read_line hits EOF -> eof_seen=True; next read_line gets line -> eof_seen=False.
+            self.assertIsNone(io_obj.read_line("First: "))
+            self.assertTrue(io_obj.eof_seen)
+            self.assertEqual(io_obj.read_line("Second: "), "after-eof")
+            self.assertFalse(io_obj.eof_seen)
+
+    def test_m12_p2_32_pass9_init_gaps(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            runner = _standard_runner()
+            sys_root = _make_system_adapter(root / "sys", runner, is_root=True)
+
+            # 1) Direct init existing-config [1] Cancel (from_menu=False vs True) and [2] Archive.
+            ctx_ex = ExecutionContext.create(system=sys_root, stdout=io.StringIO(), stderr=io.StringIO())
+            _write_sample_server(ctx_ex, with_peer=True)
+
+            io_c1 = PromptIO(stdin=io.StringIO("1\n"), stdout=ctx_ex.stdout, stderr=ctx_ex.stderr, stdin_is_tty=True, stdout_is_tty=True)
+            with self.assertRaises(ConflictError):
+                run_interactive_init(ctx_ex, io=io_c1, from_menu=False)
+
+            err_c2 = io.StringIO()
+            ctx_ex_menu = ExecutionContext.create(system=sys_root, stdout=io.StringIO(), stderr=err_c2)
+            io_c2 = PromptIO(stdin=io.StringIO("1\n"), stdout=ctx_ex_menu.stdout, stderr=err_c2, stdin_is_tty=True, stdout_is_tty=True)
+            self.assertIsNone(run_interactive_init(ctx_ex_menu, io=io_c2, from_menu=True))
+            self.assertIn("[INFO] Initialization cancelled", err_c2.getvalue())
+
+            # [2] Archive on existing config (from_menu=False)
+            io_arch = PromptIO(
+                stdin=io.StringIO("2\n\n\n\nn\n1\n\nY\n1\ny\nn\n"),
+                stdout=ctx_ex.stdout,
+                stderr=ctx_ex.stderr,
+                stdin_is_tty=True,
+                stdout_is_tty=True,
+            )
+            res_arch = run_interactive_init(ctx_ex, io=io_arch, from_menu=False)
+            self.assertIsNotNone(res_arch)
+            assert res_arch is not None
+            self.assertIsNotNone(res_arch.archive_dir)
+            self.assertTrue(res_arch.archive_dir.exists())
+
+            # 2) EOF cancellation at every init prompt stage.
+            runner_nossh = _standard_runner(public_ip=None, ssh_ports=())  # type: ignore[arg-type]
+            sys_nossh = _make_system_adapter(root / "eof-host", runner_nossh, is_root=True, ssh_ports=())
+            eof_inputs = [
+                "",                                                # endpoint
+                "203.0.113.10\n",                                  # port
+                "203.0.113.10\n51820\n",                           # subnet
+                "203.0.113.10\n51820\n10.8.0.0/24\n",              # enable_ipv6
+                "203.0.113.10\n51820\n10.8.0.0/24\nn\n",           # tunnel_mode
+                "203.0.113.10\n51820\n10.8.0.0/24\nn\n1\n",        # dns
+                "203.0.113.10\n51820\n10.8.0.0/24\nn\n1\n1.1.1.1\n",  # security_preset
+                "203.0.113.10\n51820\n10.8.0.0/24\nn\n1\n1.1.1.1\ny\n",  # firewall
+                "203.0.113.10\n51820\n10.8.0.0/24\nn\n1\n1.1.1.1\ny\n2\n",  # manual_ssh
+                "203.0.113.10\n51820\n10.8.0.0/24\nn\n1\n1.1.1.1\ny\n1\n",  # confirm_plan
+            ]
+            for seq in eof_inputs:
+                ctx_eof = ExecutionContext.create(system=sys_nossh, stdout=io.StringIO(), stderr=io.StringIO())
+                io_eof = PromptIO(
+                    stdin=io.StringIO(seq),
+                    stdout=ctx_eof.stdout,
+                    stderr=ctx_eof.stderr,
+                    stdin_is_tty=True,
+                    stdout_is_tty=True,
+                )
+                with self.assertRaises(ConflictError):
+                    run_interactive_init(ctx_eof, io=io_eof, from_menu=False)
+                self.assertFalse(ctx_eof.config_path.exists())
+
+            # 3) Explicit --output-only --auto-install-deps with missing wg -> Exit 3, no apt-get.
+            runner_nowg = _standard_runner(wg_installed=False)
+            sys_nowg = _make_system_adapter(root / "nowg", runner_nowg, is_root=True)
+            ctx_oo = ExecutionContext.create(
+                system=sys_nowg,
+                output_only=True,
+                stdout=io.StringIO(),
+                stderr=io.StringIO(),
+            )
+            with self.assertRaises(WgEnvironmentError) as oo_err:
+                run_interactive_init(
+                    ctx_oo,
+                    overrides=InitOverrides(auto_install_deps=True),
+                    io=PromptIO(stdin=io.StringIO(""), stdout=ctx_oo.stdout, stderr=ctx_oo.stderr, stdin_is_tty=True, stdout_is_tty=True),
+                )
+            self.assertEqual(oo_err.exception.exit_code, ExitCode.ENV_ERROR)
+            self.assertFalse(any(c.args[0] == "apt-get" for c in runner_nowg.calls))
+
+            # 4) InitOverrides(tunnel_mode=FULL, allowed_ips=...) -> ValidationError Exit 2.
+            with self.assertRaises(ValidationError) as ov_err:
+                run_interactive_init(
+                    ctx_oo,
+                    overrides=InitOverrides(tunnel_mode=TunnelMode.FULL, allowed_ips="10.0.0.0/24"),
+                    io=PromptIO(stdin=io.StringIO(""), stdout=ctx_oo.stdout, stderr=ctx_oo.stderr, stdin_is_tty=True, stdout_is_tty=True),
+                )
+            self.assertEqual(ov_err.exception.exit_code, ExitCode.USAGE_ERROR)
+
+    def test_m12_p2_32_pass10_peer_and_menu_gaps(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            # 1) One-time QR [3] -> [a] & missing qrencode in system mode [1]..[4] and non-system [1]..[3].
+            runner_noqr = _standard_runner(qrencode_installed=False)
+            runner_noqr.set_response(
+                ["apt-get", "install", "-y", "-qq", "qrencode"],
+                CommandResult(("apt-get",), 0, "Installed qrencode\n", ""),
+            )
+            runner_noqr.set_response(
+                ["qrencode", "-t", "ASCII"],
+                CommandResult(("qrencode", "-t", "ASCII"), 0, "ONETIME_QR\n", ""),
+            )
+            sys_root = _make_system_adapter(root / "qr-sys", runner_noqr, is_root=True)
+            out_sys = io.StringIO()
+            err_sys = io.StringIO()
+            ctx_sys = ExecutionContext.create(system=sys_root, stdout=out_sys, stderr=err_sys)
+            _write_sample_server(ctx_sys)
+            # alice -> Y -> [3] -> [a] -> [1] install via apt-get -> y confirm
+            io_sys = PromptIO(
+                stdin=io.StringIO("alice\nY\n3\na\n1\ny\n"),
+                stdout=out_sys,
+                stderr=err_sys,
+                stdin_is_tty=True,
+                stdout_is_tty=True,
+            )
+            res_sys = run_interactive_peer_add(ctx_sys, io=io_sys)
+            self.assertIsNotNone(res_sys)
+            self.assertIn("ONETIME_QR", out_sys.getvalue())
+            self.assertIn("Installed qrencode", err_sys.getvalue())
+            self.assertFalse(ctx_sys.client_config_path("alice").exists())
+
+            # Non-system [3] -> [a] -> [1] switch to file with overwrite [y/N]
+            ext_dir = ensure_secure_dir(root / "ext", mode=0o700)
+            existing_ext = ext_dir / "taken.conf"
+            existing_ext.write_text("OLD\n", encoding="utf-8")
+            os.chmod(existing_ext, 0o600)
+            alt_ext = ext_dir / "fresh.conf"
+            sys_ns = _make_system_adapter(root / "qr-ns", runner_noqr, is_root=False)
+            ns_dir = root / "ns-wg"
+            err_ns = io.StringIO()
+            ctx_ns = ExecutionContext.create(config_dir=ns_dir, system=sys_ns, stdout=io.StringIO(), stderr=err_ns)
+            _write_sample_server(ctx_ns)
+            # bob -> Y -> [3] -> [a] -> [1] file -> existing_ext (overwrite n) -> existing_ext (overwrite y) -> confirm y
+            io_ns = PromptIO(
+                stdin=io.StringIO(f"bob\nY\n3\na\n1\n{existing_ext}\nn\n{existing_ext}\ny\ny\n"),
+                stdout=ctx_ns.stdout,
+                stderr=err_ns,
+                stdin_is_tty=True,
+                stdout_is_tty=True,
+            )
+            res_ns = run_interactive_peer_add(ctx_ns, io=io_ns)
+            self.assertIsNotNone(res_ns)
+            self.assertNotIn("apt-get", err_ns.getvalue())
+            self.assertIn("Target file already exists. Overwrite it? [y/N]:", err_ns.getvalue())
+            self.assertIn("PrivateKey =", read_secure_file(existing_ext))
+
+            # 2) Dual-save (output_path + [2] save on server) and full -> split recalculation.
+            runner_ok = _standard_runner(qrencode_installed=True)
+            sys_ok = _make_system_adapter(root / "ok", runner_ok, is_root=False)
+            dual_dir = root / "dual-wg"
+            ctx_dual = ExecutionContext.create(config_dir=dual_dir, system=sys_ok, stdout=io.StringIO(), stderr=io.StringIO())
+            _write_sample_server(ctx_dual, tunnel_mode=TunnelMode.FULL)
+            # carol -> n (override policy) -> 2 (Split) -> "" (recalculate default) -> "" (dns) -> 2 (save only) -> y
+            io_dual = PromptIO(
+                stdin=io.StringIO("carol\nn\n2\n\n\n2\ny\n"),
+                stdout=ctx_dual.stdout,
+                stderr=ctx_dual.stderr,
+                stdin_is_tty=True,
+                stdout_is_tty=True,
+            )
+            res_dual = run_interactive_peer_add(
+                ctx_dual,
+                overrides=PeerAddOverrides(output_path=alt_ext),
+                io=io_dual,
+            )
+            self.assertIsNotNone(res_dual)
+            assert res_dual is not None
+            self.assertEqual(res_dual.client_config.allowed_ips, ["10.8.0.0/24"])
+            self.assertTrue(ctx_dual.client_config_path("carol").exists())
+            self.assertTrue(alt_ext.exists())
+            self.assertEqual(read_secure_file(ctx_dual.client_config_path("carol")), read_secure_file(alt_ext))
+
+            # 3) PeerAddOverrides(tunnel_mode="full", allowed_ips=...) early Exit 2 BEFORE require_root().
+            sys_nr = _make_system_adapter(root / "nonroot-peer", runner_ok, is_root=False)
+            ctx_nr = ExecutionContext.create(system=sys_nr, stdout=io.StringIO(), stderr=io.StringIO())
+            with self.assertRaises(ValidationError) as pa_err:
+                run_interactive_peer_add(
+                    ctx_nr,
+                    overrides=PeerAddOverrides(name="bob", tunnel_mode="full", allowed_ips="10.1.0.0/24"),
+                    io=PromptIO(stdin=io.StringIO(""), stdout=ctx_nr.stdout, stderr=ctx_nr.stderr, stdin_is_tty=True, stdout_is_tty=True),
+                )
+            self.assertEqual(pa_err.exception.exit_code, ExitCode.USAGE_ERROR)
+
+            # SSOT FULL + PeerAddOverrides(allowed_ips=...) early Exit 2 BEFORE require_root().
+            _write_sample_server(ctx_nr, tunnel_mode=TunnelMode.FULL)
+            with self.assertRaises(ValidationError) as ssot_err:
+                run_interactive_peer_add(
+                    ctx_nr,
+                    overrides=PeerAddOverrides(name="bob", allowed_ips="10.1.0.0/24"),
+                    io=PromptIO(stdin=io.StringIO(""), stdout=ctx_nr.stdout, stderr=ctx_nr.stderr, stdin_is_tty=True, stdout_is_tty=True),
+                )
+            self.assertEqual(ssot_err.exception.exit_code, ExitCode.USAGE_ERROR)
+
+            # 4) run_interactive_peer_add missing wg: system Y/n & output_only Exit 3.
+            runner_nowg = _standard_runner(wg_installed=False)
+            runner_nowg.set_response(
+                ["apt-get", "install", "-y", "-qq", "wireguard-tools"],
+                CommandResult(("apt-get",), 0, "Installed wg\n", ""),
+            )
+            sys_nowg_root = _make_system_adapter(root / "nowg-peer", runner_nowg, is_root=True)
+            ctx_nowg = ExecutionContext.create(system=sys_nowg_root, stdout=io.StringIO(), stderr=io.StringIO())
+            _write_sample_server(ctx_nowg)
+            with self.assertRaises(WgEnvironmentError) as decl_wg:
+                run_interactive_peer_add(
+                    ctx_nowg,
+                    io=PromptIO(stdin=io.StringIO("n\n"), stdout=ctx_nowg.stdout, stderr=ctx_nowg.stderr, stdin_is_tty=True, stdout_is_tty=True),
+                )
+            self.assertEqual(decl_wg.exception.exit_code, ExitCode.ENV_ERROR)
+            res_wg_y = run_interactive_peer_add(
+                ctx_nowg,
+                io=PromptIO(stdin=io.StringIO("y\nbob\nY\n2\ny\n"), stdout=ctx_nowg.stdout, stderr=ctx_nowg.stderr, stdin_is_tty=True, stdout_is_tty=True),
+            )
+            self.assertIsNotNone(res_wg_y)
+            ctx_nowg_oo = ExecutionContext.create(
+                config_dir=root / "nowg-oo",
+                system=_make_system_adapter(root / "nowg-oo-sys", runner_nowg, is_root=False),
+                stdout=io.StringIO(),
+                stderr=io.StringIO(),
+            )
+            _write_sample_server(ctx_nowg_oo)
+            with self.assertRaises(WgEnvironmentError) as oo_wg_err:
+                run_interactive_peer_add(
+                    ctx_nowg_oo,
+                    io=PromptIO(stdin=io.StringIO(""), stdout=ctx_nowg_oo.stdout, stderr=ctx_nowg_oo.stderr, stdin_is_tty=True, stdout_is_tty=True),
+                )
+            self.assertEqual(oo_wg_err.exception.exit_code, ExitCode.ENV_ERROR)
+
+            # 5) run_interactive_peer_remove: yes=True, dry_run=True, unmanaged/unknown Exit 4, 0-peer from_menu=False Exit 4.
+            out_rm_dry = io.StringIO()
+            ctx_rm_dry = ExecutionContext.create(config_dir=dual_dir, system=sys_ok, dry_run=True, stdout=out_rm_dry, stderr=io.StringIO())
+            res_rm_dry = run_interactive_peer_remove(
+                ctx_rm_dry,
+                name="carol",
+                io=PromptIO(stdin=io.StringIO(""), stdout=out_rm_dry, stderr=ctx_rm_dry.stderr, stdin_is_tty=True, stdout_is_tty=True),
+            )
+            self.assertIsNotNone(res_rm_dry)
+            self.assertIn("[PLAN] Action: peer remove carol", out_rm_dry.getvalue())
+            self.assertTrue(ctx_dual.client_config_path("carol").exists())
+
+            with self.assertRaises(ConflictError):
+                run_interactive_peer_remove(
+                    ctx_dual,
+                    name="unknown",
+                    yes=True,
+                    io=PromptIO(stdin=io.StringIO(""), stdout=ctx_dual.stdout, stderr=ctx_dual.stderr, stdin_is_tty=True, stdout_is_tty=True),
+                )
+            res_rm_yes = run_interactive_peer_remove(
+                ctx_dual,
+                name="carol",
+                yes=True,
+                io=PromptIO(stdin=io.StringIO(""), stdout=ctx_dual.stdout, stderr=ctx_dual.stderr, stdin_is_tty=True, stdout_is_tty=True),
+            )
+            self.assertIsNotNone(res_rm_yes)
+            self.assertFalse(ctx_dual.client_config_path("carol").exists())
+            with self.assertRaises(ConflictError):
+                run_interactive_peer_remove(
+                    ctx_dual,
+                    io=PromptIO(stdin=io.StringIO(""), stdout=ctx_dual.stdout, stderr=ctx_dual.stderr, stdin_is_tty=True, stdout_is_tty=True),
+                    from_menu=False,
+                )
+
+            # 6) Menu 4 with 0 managed peers & 4 -> [3] unstored key, plus uninitialized init failure vs first-peer failure.
+            unstored_dir = root / "menu-unstored"
+            err_m = io.StringIO()
+            ctx_m = ExecutionContext.create(config_dir=unstored_dir, system=sys_ok, stdout=io.StringIO(), stderr=err_m)
+            _write_sample_server(ctx_m, with_peer=True, store_peer_key=False)
+            io_m = PromptIO(
+                stdin=io.StringIO("4\n1\n3\n2\n1\ny\n4\n0\n"),
+                stdout=ctx_m.stdout,
+                stderr=err_m,
+                stdin_is_tty=True,
+                stdout_is_tty=True,
+            )
+            self.assertEqual(run_interactive_menu(ctx_m, io=io_m), ExitCode.OK)
+            self.assertIn("not stored on server", err_m.getvalue())
+            self.assertIn("[INFO] No managed peers found.", err_m.getvalue())
+
+            # Uninitialized init failure returns non-zero exit code.
+            ctx_uninit_fail = ExecutionContext.create(
+                system=_make_system_adapter(root / "uninit-nr", runner_ok, is_root=False),
+                stdout=io.StringIO(),
+                stderr=io.StringIO(),
+            )
+            rc_fail = run_interactive_menu(
+                ctx_uninit_fail,
+                io=PromptIO(stdin=io.StringIO("y\n"), stdout=ctx_uninit_fail.stdout, stderr=ctx_uninit_fail.stderr, stdin_is_tty=True, stdout_is_tty=True),
+            )
+            self.assertEqual(rc_fail, ExitCode.ENV_ERROR)
+
+            # First-peer recoverable failure in uninitialized menu enters menu loop cleanly!
+            fp_dir = root / "menu-fp-fail"
+            runner_fp = _standard_runner()
+            runner_fp.queue_responses(
+                ["wg", "genkey"],
+                [
+                    CommandResult(("wg", "genkey"), 0, f"{SERVER_PRIV}\n", ""),
+                    CommandResult(("wg", "genkey"), 1, "", "peer genkey failed"),
+                ],
+            )
+            err_fp = io.StringIO()
+            ctx_fp = ExecutionContext.create(
+                config_dir=fp_dir,
+                system=_make_system_adapter(root / "fp-sys", runner_fp, is_root=False),
+                stdout=io.StringIO(),
+                stderr=err_fp,
+            )
+            io_fp = PromptIO(
+                stdin=io.StringIO("y\nvpn.example.com\n\n\nn\n1\n\nY\ny\ny\nalice\nY\n2\ny\n0\n"),
+                stdout=ctx_fp.stdout,
+                stderr=err_fp,
+                stdin_is_tty=True,
+                stdout_is_tty=True,
+            )
+            self.assertEqual(run_interactive_menu(ctx_fp, io=io_fp), ExitCode.OK)
+            self.assertIn("[INFO] Server initialization remains intact.", err_fp.getvalue())
+            self.assertIn("+--- Main Menu ---+", err_fp.getvalue())
+
+            # 7) Menu 1 propagating non-TTY QR ValidationError (Exit 2).
+            io_m_nontty_qr = PromptIO(
+                stdin=io.StringIO("1\nbob\nY\n1\n"),
+                stdout=ctx_m.stdout,
+                stderr=io.StringIO(),
+                stdin_is_tty=False,
+                stdout_is_tty=False,
+            )
+            with self.assertRaises(ValidationError) as m_qr_err:
+                run_interactive_menu(ctx_m, io=io_m_nontty_qr)
+            self.assertEqual(m_qr_err.exception.exit_code, ExitCode.USAGE_ERROR)
 
 
 if __name__ == "__main__":

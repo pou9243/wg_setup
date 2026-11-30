@@ -33,6 +33,8 @@ _PACKAGE_NAME_RE = re.compile(r"[a-zA-Z0-9][a-zA-Z0-9+.:-]*", re.ASCII)
 _KEY_LINE_RE = re.compile(r"(?im)^(\s*(?:PrivateKey|PresharedKey)\s*=\s*).*$")
 _INLINE_KEY_RE = re.compile(r"(?i)\b(PrivateKey|PresharedKey)\s*=\s*\S+")
 _IP_LINK_FLAGS_RE = re.compile(r"<([^>]*)>")
+_ANSI_OSC_RE = re.compile(r"\x1b\][^\x07\x1b]*(?:\x07|\x1b\\)")
+_ANSI_CSI_RE = re.compile(r"(?:\x1b\[|\x9b)[0-?]*[ -/]*[@-~]")
 
 _DEFAULT_READONLY_PREFIXES: tuple[tuple[str, ...], ...] = (
     ("wg", "show"),
@@ -50,6 +52,7 @@ _DEFAULT_READONLY_PREFIXES: tuple[tuple[str, ...], ...] = (
     ("systemctl", "show"),
     ("ss",),
     ("ufw", "status"),
+    ("ufw", "--version"),
     ("nft", "list"),
     ("nft", "-j", "list"),
     ("iptables-save",),
@@ -84,10 +87,10 @@ _IPTABLES_MUTATION_FLAGS: frozenset[str] = frozenset(
 )
 
 _FORBIDDEN_READONLY_FLAGS: dict[str, frozenset[str]] = {
-    "sysctl": frozenset({"-w", "--write", "-p", "--load", "--system"}),
-    "ss": frozenset({"-K", "--kill"}),
-    "iptables-save": frozenset({"-f", "--file"}),
-    "ip6tables-save": frozenset({"-f", "--file"}),
+    "sysctl": frozenset({"-w", "--write", "-p", "--load", "--system", "-f", "--file"}),
+    "ss": frozenset({"-K", "--kill", "-D", "--diag", "-F", "--filter"}),
+    "iptables-save": frozenset({"-f", "--file", "-M", "--modprobe"}),
+    "ip6tables-save": frozenset({"-f", "--file", "-M", "--modprobe"}),
     "iptables": _IPTABLES_MUTATION_FLAGS,
     "ip6tables": _IPTABLES_MUTATION_FLAGS,
 }
@@ -204,6 +207,41 @@ def _validate_command_args(args: Sequence[str]) -> tuple[str, ...]:
     return args_tuple
 
 
+def _sanitize_ascii_detail(text: str) -> str:
+    """Strip ANSI escape sequences and normalize text to printable 7-bit ASCII."""
+    cleaned = _ANSI_OSC_RE.sub("", text)
+    cleaned = _ANSI_CSI_RE.sub("", cleaned)
+    chunks: list[str] = []
+    for ch in cleaned:
+        code = ord(ch)
+        if ch in ("\r", "\n", "\t"):
+            chunks.append(" ")
+        elif 0x20 <= code < 0x7F:
+            chunks.append(ch)
+        else:
+            chunks.append("?")
+    return " ".join("".join(chunks).split())
+
+
+def _extract_subprocess_error_detail(exc: subprocess.SubprocessError) -> str:
+    """Extract error message and captured stdout/stderr details from SubprocessError."""
+    parts: list[str] = []
+    base_msg = str(exc).strip()
+    if base_msg:
+        parts.append(base_msg)
+    for attr in ("stderr", "stdout"):
+        raw_val = getattr(exc, attr, None)
+        if isinstance(raw_val, bytes):
+            text_val = raw_val.decode("utf-8", errors="replace").strip()
+        elif isinstance(raw_val, str):
+            text_val = raw_val.strip()
+        else:
+            text_val = ""
+        if text_val:
+            parts.append(f"{attr}: {text_val}")
+    return "; ".join(parts)
+
+
 def _redact_sensitive_output(text: str, input_text: str | None) -> str:
     """Redact PrivateKey/PresharedKey directives and sensitive stdin values from output."""
     if not text:
@@ -317,17 +355,29 @@ class SubprocessCommandRunner:
             run_kwargs["input"] = input_text
 
         cmd_name = args_tuple[0]
+        safe_cmd_name = _sanitize_ascii_detail(cmd_name) or "command"
         try:
             completed = self._subprocess_run(list(args_tuple), **run_kwargs)
         except FileNotFoundError as exc:
-            raise WgEnvironmentError(f"Required command not found: {cmd_name}.") from exc
+            raise WgEnvironmentError(f"Required command not found: {safe_cmd_name}.") from exc
+        except subprocess.SubprocessError as exc:
+            raw_err = _extract_subprocess_error_detail(exc)
+            redacted = _redact_sensitive_output(raw_err, input_text) if redact_input else raw_err
+            safe_err = _sanitize_ascii_detail(redacted)
+            if redact_input and safe_err:
+                safe_err = _redact_sensitive_output(safe_err, input_text)
+            raise ExecutionError(
+                f"Failed to execute command {safe_cmd_name}: {safe_err}"
+            ) from (None if redact_input else exc)
         except (OSError, ValueError) as exc:
             raw_err = str(exc)
-            safe_err = _redact_sensitive_output(raw_err, input_text) if redact_input else raw_err
-            cause = exc if safe_err == raw_err else None
+            redacted = _redact_sensitive_output(raw_err, input_text) if redact_input else raw_err
+            safe_err = _sanitize_ascii_detail(redacted)
+            if redact_input and safe_err:
+                safe_err = _redact_sensitive_output(safe_err, input_text)
             raise ExecutionError(
-                f"Failed to execute command {cmd_name}: {safe_err}"
-            ) from cause
+                f"Failed to execute command {safe_cmd_name}: {safe_err}"
+            ) from (None if redact_input else exc)
 
         raw_stdout = completed.stdout or ""
         raw_stderr = completed.stderr or ""
@@ -354,8 +404,10 @@ class SubprocessCommandRunner:
             stderr=stderr,
         )
         if check and returncode != 0:
-            detail = stderr.strip()
-            cmd_display = shlex.join(args_tuple)
+            detail = _sanitize_ascii_detail(stderr.strip())
+            if redact_input and detail:
+                detail = _redact_sensitive_output(detail, input_text)
+            cmd_display = _sanitize_ascii_detail(shlex.join(args_tuple))
             if detail:
                 raise ExecutionError(
                     f"Command '{cmd_display}' failed with exit code {returncode}: {detail}"
@@ -402,9 +454,36 @@ class DryRunCommandRunner:
 
     def _is_readonly_command(self, args_tuple: tuple[str, ...]) -> bool:
         binary = args_tuple[0]
+        rest = args_tuple[1:]
+        if binary == "sysctl":
+            for arg in rest:
+                if "=" in arg:
+                    return False
+                if (
+                    arg.startswith("-")
+                    and not arg.startswith("--")
+                    and any(ch in "wpf" for ch in arg[1:])
+                ):
+                    return False
+        elif binary == "ss":
+            for arg in rest:
+                if (
+                    arg.startswith("-")
+                    and not arg.startswith("--")
+                    and any(ch in "KDF" for ch in arg[1:])
+                ):
+                    return False
+        elif binary in ("iptables-save", "ip6tables-save"):
+            for arg in rest:
+                if arg.startswith(("-f", "--file", "-M", "--modprobe")):
+                    return False
+        elif binary == "nft":
+            if any(";" in arg for arg in rest):
+                return False
+
         forbidden = _FORBIDDEN_READONLY_FLAGS.get(binary)
         if forbidden is not None:
-            for arg in args_tuple[1:]:
+            for arg in rest:
                 if arg in forbidden or any(
                     flag.startswith("--") and arg.startswith(f"{flag}=") for flag in forbidden
                 ):
@@ -439,6 +518,10 @@ class DryRunCommandRunner:
             (input_text is None and self._is_readonly_command(args_tuple))
             or (input_text is not None and self._can_delegate_with_input(args_tuple))
         ):
+            cmd_name = args_tuple[0]
+            if cmd_name in self._which_map and self._which_map[cmd_name] is None:
+                safe_cmd = _sanitize_ascii_detail(cmd_name) or "command"
+                raise WgEnvironmentError(f"Required command not found: {safe_cmd}.")
             return self._read_delegate.run(
                 args_tuple,
                 input_text=input_text,
@@ -591,14 +674,16 @@ class SystemAdapter:
         """Raise WgEnvironmentError (Exit 3) when the host OS is unsupported."""
         os_id, os_version, supported = self.detect_os()
         if not supported:
-            if not os_id or _has_control_char(os_id) or _has_control_char(os_version):
+            safe_id = _sanitize_ascii_detail(os_id)
+            safe_version = _sanitize_ascii_detail(os_version)
+            if not safe_id:
                 raise WgEnvironmentError(
                     "Unsupported or undetectable operating system. "
                     "Supported OS: Ubuntu 22.04, Ubuntu 24.04, Debian 12."
                 )
-            version_part = f" {os_version}" if os_version else ""
+            version_part = f" {safe_version}" if safe_version else ""
             raise WgEnvironmentError(
-                f"Unsupported operating system: {os_id}{version_part}. "
+                f"Unsupported operating system: {safe_id}{version_part}. "
                 "Supported OS: Ubuntu 22.04, Ubuntu 24.04, Debian 12."
             )
 
@@ -723,6 +808,7 @@ class SystemAdapter:
         if not unique_packages:
             return
 
+        self.require_root()
         target_stderr = stderr if stderr is not None else sys.stderr
         apt_env = {"DEBIAN_FRONTEND": "noninteractive", "LC_ALL": "C"}
 
@@ -749,32 +835,46 @@ class SystemAdapter:
 
     def _safe_read_text(self, path: Path) -> str:
         """Read UTF-8 text from a regular file using lstat + O_NOFOLLOW|O_NONBLOCK + fstat."""
-        lst = os.lstat(path)
+        try:
+            lst = os.lstat(path)
+        except FileNotFoundError:
+            raise
+        except OSError as exc:
+            raise ExecutionError(f"Failed to inspect file {path}: {exc}") from exc
+
         if not stat.S_ISREG(lst.st_mode):
             raise ExecutionError(f"Refusing to read non-regular file: {path}")
 
         flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0)
         try:
             fd = os.open(path, flags)
+        except FileNotFoundError:
+            raise
         except OSError as exc:
             if exc.errno in (errno.ELOOP, errno.EISDIR, errno.ENXIO):
                 raise ExecutionError(f"Refusing to read unsafe or non-regular file: {path}") from exc
-            raise
+            raise ExecutionError(f"Failed to open file for reading ({path}): {exc}") from exc
 
         try:
             fst = os.fstat(fd)
             if not stat.S_ISREG(fst.st_mode) or fst.st_ino != lst.st_ino or fst.st_dev != lst.st_dev:
                 raise ExecutionError(f"Refusing to read non-regular or replaced file: {path}")
             return self._read_fd_text(fd)
+        except OSError as exc:
+            raise ExecutionError(f"Failed to read file {path}: {exc}") from exc
         finally:
             os.close(fd)
 
     def _safe_write_text(self, path: Path, content: str, *, mode: int = 0o644) -> None:
         """Write UTF-8 text to a regular file safely using lstat + O_NOFOLLOW|O_NONBLOCK + fstat."""
-        if path.exists() or path.is_symlink():
+        try:
             lst = os.lstat(path)
-            if not stat.S_ISREG(lst.st_mode):
-                raise ExecutionError(f"Refusing to write non-regular file: {path}")
+        except FileNotFoundError:
+            lst = None
+        except OSError as exc:
+            raise ExecutionError(f"Failed to inspect file {path}: {exc}") from exc
+        if lst is not None and not stat.S_ISREG(lst.st_mode):
+            raise ExecutionError(f"Refusing to write non-regular file: {path}")
 
         try:
             path.parent.mkdir(parents=True, exist_ok=True)
@@ -798,8 +898,13 @@ class SystemAdapter:
             encoded = content.encode("utf-8")
             written = 0
             while written < len(encoded):
-                written += os.write(fd, memoryview(encoded)[written:])
+                chunk_written = os.write(fd, memoryview(encoded)[written:])
+                if chunk_written <= 0:
+                    raise ExecutionError(f"Short write while writing file: {path}")
+                written += chunk_written
             os.fsync(fd)
+        except OSError as exc:
+            raise ExecutionError(f"Failed to write file {path}: {exc}") from exc
         finally:
             os.close(fd)
 
@@ -809,9 +914,16 @@ class SystemAdapter:
             lst = os.lstat(path)
         except FileNotFoundError:
             return False
+        except OSError as exc:
+            raise ExecutionError(f"Failed to inspect file for removal ({path}): {exc}") from exc
         if not stat.S_ISREG(lst.st_mode):
             raise ExecutionError(f"Refusing to unlink non-regular file: {path}")
-        os.unlink(path)
+        try:
+            os.unlink(path)
+        except FileNotFoundError:
+            return False
+        except OSError as exc:
+            raise ExecutionError(f"Failed to unlink file {path}: {exc}") from exc
         return True
 
     def apply_sysctl(self, enable_ipv6: bool) -> dict[str, Any]:
@@ -878,11 +990,23 @@ class SystemAdapter:
                 mode=0o644,
             )
             self.runner.run(["sysctl", "-p", str(sysctl_path)], check=True)
+            active_keys: set[str] = set()
+            for raw_line in restored_text.splitlines():
+                stripped = raw_line.strip()
+                if not stripped or stripped.startswith(("#", ";")) or "=" not in stripped:
+                    continue
+                parsed_key = stripped.split("=", 1)[0].strip()
+                if parsed_key:
+                    active_keys.add(parsed_key)
             runtime_values = snapshot.get("runtime_values") or {}
             if isinstance(runtime_values, Mapping):
                 for key, val in runtime_values.items():
                     if isinstance(key, str) and isinstance(val, str) and val != "":
-                        if key not in restored_text and not _has_control_char(key) and not _has_control_char(val):
+                        if (
+                            key not in active_keys
+                            and not _has_control_char(key)
+                            and not _has_control_char(val)
+                        ):
                             self.runner.run(["sysctl", "-w", f"{key}={val}"], check=True)
             return
 

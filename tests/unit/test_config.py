@@ -449,6 +449,134 @@ class TestPeerMarkersAndUnmanagedParsing(unittest.TestCase):
             parse_server_config(bad_psk_text, source_path="/tmp/wg0.conf")
         self.assertIn("PresharedKey", str(psk_ctx.exception))
         self.assertNotIn(bad_psk, str(psk_ctx.exception))
+        self.assertNotIn(bad_psk, repr(psk_ctx.exception))
+        self.assertIsNone(psk_ctx.exception.__cause__)
+
+    def test_rejects_unexpected_secret_directives_and_duplicate_keys_with_no_cause(self) -> None:
+        secret = "SUPER_SECRET_SENTINEL_VALUE_999"
+        conf_path = "/tmp/isolated/wg0.conf"
+
+        # [Interface] PresharedKey must be rejected without leaking secret and with __cause__ is None
+        iface_psk_text = (
+            f"[Interface]\nListenPort = 51820\nPrivateKey = {SERVER_PRIV}\n"
+            f"PresharedKey = {secret}\n"
+        )
+        with self.assertRaises(ConflictError) as ctx_iface_psk:
+            parse_server_config(iface_psk_text, source_path=conf_path)
+        self.assertEqual(ctx_iface_psk.exception.exit_code, ExitCode.CONFLICT_ERROR)
+        self.assertNotIn(secret, str(ctx_iface_psk.exception))
+        self.assertNotIn(secret, repr(ctx_iface_psk.exception))
+        self.assertIsNone(ctx_iface_psk.exception.__cause__)
+
+        # Managed [Peer] PrivateKey must be rejected without leaking secret and with __cause__ is None
+        peer_priv_text = (
+            f"[Interface]\nListenPort = 51820\nPrivateKey = {SERVER_PRIV}\n"
+            f"# BEGIN_PEER alice\n[Peer]\nPublicKey = {PEER1_PUB}\n"
+            f"PrivateKey = {secret}\nAllowedIPs = 10.8.0.2/32\n# END_PEER alice\n"
+        )
+        with self.assertRaises(ConflictError) as ctx_peer_priv:
+            parse_server_config(peer_priv_text, source_path=conf_path)
+        self.assertEqual(ctx_peer_priv.exception.exit_code, ExitCode.CONFLICT_ERROR)
+        self.assertNotIn(secret, str(ctx_peer_priv.exception))
+        self.assertNotIn(secret, repr(ctx_peer_priv.exception))
+        self.assertIsNone(ctx_peer_priv.exception.__cause__)
+
+        # Verify __cause__ is None on invalid/duplicate PrivateKey and duplicate PresharedKey
+        for secret_err_text in (
+            f"[Interface]\nListenPort = 51820\nPrivateKey = {secret}\n",
+            f"[Interface]\nListenPort = 51820\nPrivateKey = {SERVER_PRIV}\nPrivateKey = {secret}\n",
+            (
+                f"[Interface]\nListenPort = 51820\nPrivateKey = {SERVER_PRIV}\n"
+                f"# BEGIN_PEER alice\n[Peer]\nPublicKey = {PEER1_PUB}\n"
+                f"PresharedKey = {PEER1_PSK}\nPresharedKey = {secret}\n"
+                "AllowedIPs = 10.8.0.2/32\n# END_PEER alice\n"
+            ),
+            (
+                f"[Interface]\nListenPort = 51820\nPrivateKey = {SERVER_PRIV}\n"
+                f"[Peer]\nPublicKey = {UNMANAGED_PUB_1}\n"
+                f"PresharedKey = {UNMANAGED_PSK_1}\nPresharedKey = {secret}\n"
+                "AllowedIPs = 10.8.0.5/32\n"
+            ),
+        ):
+            with self.subTest(secret_err_text=secret_err_text):
+                with self.assertRaises(ConflictError) as ctx_secret:
+                    parse_server_config(secret_err_text, source_path=conf_path)
+                self.assertEqual(ctx_secret.exception.exit_code, ExitCode.CONFLICT_ERROR)
+                self.assertNotIn(secret, str(ctx_secret.exception))
+                self.assertNotIn(secret, repr(ctx_secret.exception))
+                self.assertIsNone(ctx_secret.exception.__cause__)
+
+        # Duplicate PublicKey inside a single [Peer] block (managed and unmanaged)
+        for dup_pub_block in (
+            f"# BEGIN_PEER alice\n[Peer]\nPublicKey = {PEER1_PUB}\nPublicKey = {PEER2_PUB}\nAllowedIPs = 10.8.0.2/32\n# END_PEER alice\n",
+            f"[Peer]\nPublicKey = {UNMANAGED_PUB_1}\nPublicKey = {UNMANAGED_PUB_2}\nAllowedIPs = 10.8.0.5/32\n",
+        ):
+            with self.assertRaises(ConflictError) as ctx_dup_pub:
+                parse_server_config(
+                    f"[Interface]\nListenPort = 51820\nPrivateKey = {SERVER_PRIV}\n{dup_pub_block}"
+                )
+            self.assertEqual(ctx_dup_pub.exception.exit_code, ExitCode.CONFLICT_ERROR)
+
+    def test_postup_bracket_directives_parse_and_malformed_section_fails(self) -> None:
+        text = "\n".join(
+            [
+                _full_headers_block(),
+                "",
+                "[Interface]",
+                "Address = 10.8.0.1/24",
+                "ListenPort = 51820",
+                f"PrivateKey = {SERVER_PRIV}",
+                "PostUp = [ -f /tmp/x ]",
+                "PostUp = logger [wg0]",
+                "PostDown = [ -e /run/wg0 ]",
+            ]
+        )
+        cfg = parse_server_config(text)
+        self.assertEqual(cfg.post_up, ["[ -f /tmp/x ]", "logger [wg0]"])
+        self.assertEqual(cfg.post_down, ["[ -e /run/wg0 ]"])
+
+        rendered = render_server_config(cfg)
+        self.assertIn("PostUp = [ -f /tmp/x ]", rendered)
+        self.assertIn("PostUp = logger [wg0]", rendered)
+        self.assertIn("PostDown = [ -e /run/wg0 ]", rendered)
+        reparsed = parse_server_config(rendered)
+        self.assertEqual(reparsed.post_up, cfg.post_up)
+        self.assertEqual(reparsed.post_down, cfg.post_down)
+
+        for malformed in ("Interface]", "[Interface"):
+            with self.assertRaises(ConflictError) as ctx:
+                parse_server_config(f"{malformed}\nListenPort = 51820\nPrivateKey = {SERVER_PRIV}\n")
+            self.assertEqual(ctx.exception.exit_code, ExitCode.CONFLICT_ERROR)
+
+    def test_duplicate_public_key_across_peer_blocks_rejected_on_parse(self) -> None:
+        base_iface = f"[Interface]\nListenPort = 51820\nPrivateKey = {SERVER_PRIV}\n"
+        cases = [
+            # managed + managed
+            (
+                f"# BEGIN_PEER alice\n[Peer]\nPublicKey = {PEER1_PUB}\nAllowedIPs = 10.8.0.2/32\n# END_PEER alice\n"
+                f"# BEGIN_PEER bob\n[Peer]\nPublicKey = {PEER1_PUB}\nAllowedIPs = 10.8.0.3/32\n# END_PEER bob\n"
+            ),
+            # managed + unmanaged
+            (
+                f"# BEGIN_PEER alice\n[Peer]\nPublicKey = {PEER1_PUB}\nAllowedIPs = 10.8.0.2/32\n# END_PEER alice\n"
+                f"[Peer]\nPublicKey = {PEER1_PUB}\nAllowedIPs = 10.8.0.3/32\n"
+            ),
+            # unmanaged + managed
+            (
+                f"[Peer]\nPublicKey = {UNMANAGED_PUB_1}\nAllowedIPs = 10.8.0.5/32\n"
+                f"# BEGIN_PEER bob\n[Peer]\nPublicKey = {UNMANAGED_PUB_1}\nAllowedIPs = 10.8.0.3/32\n# END_PEER bob\n"
+            ),
+            # unmanaged + unmanaged
+            (
+                f"[Peer]\nPublicKey = {UNMANAGED_PUB_1}\nAllowedIPs = 10.8.0.5/32\n"
+                f"[Peer]\nPublicKey = {UNMANAGED_PUB_1}\nAllowedIPs = 10.8.0.6/32\n"
+            ),
+        ]
+        for body in cases:
+            with self.subTest(body=body):
+                with self.assertRaises(ConflictError) as ctx:
+                    parse_server_config(base_iface + body)
+                self.assertEqual(ctx.exception.exit_code, ExitCode.CONFLICT_ERROR)
 
 
 class TestServerConfigRenderingAndRoundtrip(unittest.TestCase):
@@ -562,6 +690,146 @@ class TestServerConfigRenderingAndRoundtrip(unittest.TestCase):
         self.assertIn(f"PrivateKey = {REDACTED_VALUE}", masked_real)
         self.assertNotIn(SERVER_PRIV, masked_real)
 
+    def test_render_rejects_secret_section_marker_extra_lines_and_duplicate_public_keys(self) -> None:
+        secret = "SECRET_PROGRAMMATIC_LINE_LEAK_GUARD"
+        dangerous_lines = [
+            f"PrivateKey = {secret}",
+            f"PresharedKey = {secret}",
+            f"pRiVaTeKeY={secret}",
+            f"pReShArEdKeY\t=\t{secret}",
+            "[Peer]",
+            "[Interface]",
+            "Interface]",
+            "# BEGIN_PEER injected",
+            "# END_PEER injected",
+            "#BEGIN_PEER injected",
+            "# END_PEER",
+        ]
+        for bad_line in dangerous_lines:
+            with self.subTest(bad_line=bad_line):
+                cfg_iface = ServerConfig(
+                    addresses=["10.8.0.1/24"],
+                    listen_port=51820,
+                    private_key=SERVER_PRIV,
+                    extra_interface_lines=[bad_line],
+                    metadata=ServerMetadata(endpoint="198.51.100.1"),
+                )
+                with self.assertRaises(ValidationError) as ctx_i:
+                    render_server_config(cfg_iface)
+                self.assertNotIn(secret, str(ctx_i.exception))
+                self.assertNotIn(secret, repr(ctx_i.exception))
+
+                cfg_peer = ServerConfig(
+                    addresses=["10.8.0.1/24"],
+                    listen_port=51820,
+                    private_key=SERVER_PRIV,
+                    metadata=ServerMetadata(endpoint="198.51.100.1"),
+                    peers=[
+                        PeerConfig(
+                            public_key=PEER1_PUB,
+                            name="alice",
+                            managed=True,
+                            allowed_ips=["10.8.0.2/32"],
+                            extra_lines=[bad_line],
+                        )
+                    ],
+                )
+                with self.assertRaises(ValidationError) as ctx_p:
+                    render_server_config(cfg_peer)
+                self.assertNotIn(secret, str(ctx_p.exception))
+                self.assertNotIn(secret, repr(ctx_p.exception))
+
+        # Duplicate PublicKey across managed+managed, managed+unmanaged, unmanaged+unmanaged on render
+        dup_render_cases = [
+            [
+                PeerConfig(public_key=PEER1_PUB, name="alice", managed=True, allowed_ips=["10.8.0.2/32"]),
+                PeerConfig(public_key=PEER1_PUB, name="bob", managed=True, allowed_ips=["10.8.0.3/32"]),
+            ],
+            [
+                PeerConfig(public_key=PEER1_PUB, name="alice", managed=True, allowed_ips=["10.8.0.2/32"]),
+                PeerConfig(
+                    public_key=PEER1_PUB,
+                    managed=False,
+                    allowed_ips=["10.8.0.5/32"],
+                    raw_lines=["[Peer]", f"PublicKey = {PEER1_PUB}", "AllowedIPs = 10.8.0.5/32"],
+                ),
+            ],
+            [
+                PeerConfig(public_key=UNMANAGED_PUB_1, managed=False, allowed_ips=["10.8.0.5/32"]),
+                PeerConfig(
+                    public_key="",
+                    managed=False,
+                    allowed_ips=["10.8.0.6/32"],
+                    raw_lines=["[Peer]", f"PublicKey = {UNMANAGED_PUB_1}", "AllowedIPs = 10.8.0.6/32"],
+                ),
+            ],
+        ]
+        for peers in dup_render_cases:
+            with self.subTest(peers=peers):
+                dup_cfg = ServerConfig(
+                    addresses=["10.8.0.1/24"],
+                    listen_port=51820,
+                    private_key=SERVER_PRIV,
+                    metadata=ServerMetadata(endpoint="198.51.100.1"),
+                    peers=peers,
+                )
+                with self.assertRaises(ConflictError) as ctx_dup:
+                    render_server_config(dup_cfg)
+                self.assertEqual(ctx_dup.exception.exit_code, ExitCode.CONFLICT_ERROR)
+
+    def test_multi_step_roundtrip_preserves_unmanaged_and_interface_directives(self) -> None:
+        initial_text = "\n".join(
+            [
+                _full_headers_block(),
+                "",
+                "[Interface]",
+                "Address = 10.8.0.1/24",
+                "ListenPort = 51820",
+                f"PrivateKey = {SERVER_PRIV}",
+                "PostUp = [ -f /tmp/wg-hook ]",
+                "# Interface custom comment",
+                "MTU = 1420",
+                "FwMark = 0xca6c",
+                "",
+                "# Unmanaged remote site",
+                "[Peer]",
+                f"PublicKey = {UNMANAGED_PUB_1}",
+                f"PresharedKey = {UNMANAGED_PSK_1}",
+                "",
+                "# Unmanaged note inside peer",
+                "AllowedIPs = 10.8.0.50/24",
+                "PersistentKeepalive = 30",
+            ]
+        ) + "\n"
+
+        cfg1 = parse_server_config(initial_text)
+        cfg1.peers.append(
+            PeerConfig(
+                public_key=PEER1_PUB,
+                name="alice",
+                managed=True,
+                preshared_key=PEER1_PSK,
+                allowed_ips=["10.8.0.2/32"],
+                persistent_keepalive=25,
+            )
+        )
+        rendered1 = render_server_config(cfg1)
+        self.assertTrue(rendered1.isascii())
+
+        cfg2 = parse_server_config(rendered1)
+        self.assertEqual(len(cfg2.peers), 2)
+        cfg2.peers = [p for p in cfg2.peers if not (p.managed and p.name == "alice")]
+        rendered2 = render_server_config(cfg2)
+        self.assertTrue(rendered2.isascii())
+
+        cfg3 = parse_server_config(rendered2)
+        self.assertEqual(cfg3.extra_interface_lines, ["# Interface custom comment", "MTU = 1420", "FwMark = 0xca6c"])
+        self.assertEqual(cfg3.post_up, ["[ -f /tmp/wg-hook ]"])
+        self.assertEqual(len(cfg3.peers), 1)
+        self.assertFalse(cfg3.peers[0].managed)
+        self.assertEqual(cfg3.peers[0].preshared_key, UNMANAGED_PSK_1)
+        self.assertEqual(cfg3.peers[0].raw_lines, cfg1.peers[0].raw_lines)
+
 
 class TestClientConfigRenderingAndSSOTResolution(unittest.TestCase):
     """Tests for §4.4 SSOT AllowedIPs resolution, DNS inheritance, and client rendering."""
@@ -654,6 +922,20 @@ class TestClientConfigRenderingAndSSOTResolution(unittest.TestCase):
         self.assertEqual(
             resolve_peer_allowed_ips(srv_full_dual, tunnel_mode=TunnelMode.SPLIT),
             ["10.8.0.0/24", "fd42:42:42::/64"],
+        )
+
+        # Non-canonical IPv6 CIDR dedup equivalence & str inputs for tunnel_mode / allowed_ips
+        self.assertEqual(
+            resolve_peer_allowed_ips(
+                srv_split_dual,
+                tunnel_mode="split",
+                allowed_ips="192.168.1.0/24,fd42:42:42:0:0:0:0:0/64",
+            ),
+            ["10.8.0.0/24", "fd42:42:42::/64", "192.168.1.0/24"],
+        )
+        self.assertEqual(
+            resolve_peer_allowed_ips(srv_split_dual, tunnel_mode="full"),
+            ["0.0.0.0/0", "::/0"],
         )
 
     def test_build_client_config_dns_inheritance_addresses_and_missing_endpoint(self) -> None:
@@ -976,6 +1258,45 @@ class TestStripWgQuickDirectives(unittest.TestCase):
         ) + "\n"
         self.assertEqual(stripped, expected)
         self.assertEqual(strip_wg_quick_directives("# only comments\n\n; more\n"), "")
+
+    def test_strip_wg_quick_case_insensitive_sections_tabs_equals_crlf_and_peer_preserve(self) -> None:
+        raw_conf = "\r\n".join(
+            [
+                "[interface]",
+                "Address\t=\t10.8.0.1/24",
+                "MTU=1420",
+                "ListenPort=51820",
+                f"PrivateKey\t=\t{SERVER_PRIV}",
+                "",
+                "[PEER]",
+                f"PublicKey = {PEER1_PUB}",
+                "Address = 10.8.0.2/32",
+                "MTU\t=\t1280",
+                "AllowedIPs=10.8.0.2/32",
+                "",
+                "[INTERFACE]",
+                "PreUp=echo hi",
+                "FwMark\t=\t0x42",
+                "",
+            ]
+        )
+        stripped = strip_wg_quick_directives(raw_conf)
+        expected = "\n".join(
+            [
+                "[interface]",
+                "ListenPort=51820",
+                f"PrivateKey\t=\t{SERVER_PRIV}",
+                "[PEER]",
+                f"PublicKey = {PEER1_PUB}",
+                "Address = 10.8.0.2/32",
+                "MTU\t=\t1280",
+                "AllowedIPs=10.8.0.2/32",
+                "[INTERFACE]",
+                "FwMark\t=\t0x42",
+            ]
+        ) + "\n"
+        self.assertEqual(stripped, expected)
+        self.assertNotIn("\r", stripped)
 
 
 if __name__ == "__main__":
