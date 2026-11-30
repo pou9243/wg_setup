@@ -4,8 +4,42 @@
 - **목표:** 리눅스 서버에 WireGuard VPN 서버를 쉽게 구축하고 피어(클라이언트)를 추가·삭제·QR 발급하는 재사용 CLI 도구.
 - **비목표 (당분간 구현 안 함):** 웹 UI 대시보드, Windows 서버 지원, 다중 VPN 허브-스포크 클러스터링.
 
-## 2. 현재 마일스톤 (M1 ~ M11 전체 완료) [확정 후 구현 중 수정 금지]
-- 계획된 초기 구현 마일스톤(M1 ~ M11)이 모두 완료되었으며, 후속 확장 아이디어는 §7 백로그를 참고한다.
+## 2. 현재 마일스톤 (M12: 12-Pass 전수 Code Audit · 결함 수정 · 회귀 검증) [확정 후 구현 중 수정 금지]
+
+### M12: 12-Pass 전수 Code Audit · 결함 수정 · 회귀 검증 *(진행 예정)*
+- **목표:** M1~M11 초기 구현 코드베이스 전체(`src/wg_setup/`, `tests/`, `pyproject.toml`)의 무결성, 버그, 보안 경계, 엣지 케이스 누락, 모듈 간 계약 및 `SPEC.md` 준수 여부를 에이전트가 소화 가능한 12개 Pass 단위로 전수 감사하고, 발견된 결함을 우선순위에 따라 수정·회귀 검증하여 릴리스 준비 상태를 확정한다.
+- **대상 범위:** `pyproject.toml`, `AGENTS.md`, `SPEC.md`, `src/wg_setup/*.py` (11개 파일, 13,379줄), `tests/conftest.py`, `tests/unit/*.py` (9개 파일), `tests/integration/*.py` (2개 파일)
+- **선행 의존성:** M1 ~ M11
+- **실행 토폴로지 (5-Wave / 컨텍스트 격리):**
+  - `Wave 1 (기반)`: Pass 1 (`models`, 패키징)
+  - `Wave 2a (어댑터)`: Pass 2 (`system`) ∥ Pass 3 (`crypto`)
+  - `Wave 2b (도메인)`: Pass 4 (`config`) ∥ Pass 5 (`network`) ∥ Pass 6 (`firewall`)
+  - `Wave 3 (서비스)`: Pass 7 (`service` L1–1986) → Pass 8 (`service` L1987–3507)
+  - `Wave 4 (UX/CLI)`: Pass 9 (`prompts` L1–1097) → Pass 10 (`prompts` L1098–2119) → Pass 11 (`cli`)
+  - `Wave 5 (최종 수렴)`: Pass 12 (정적 불변식 스캔 + E2E + `conftest` + Cross-Module 계약 + `SPEC.md` 추적성)
+  - 각 Pass 에이전트는 지정 대상 파일·대응 테스트·`SPEC.md` 해당 절·선행 Pass `Handoff Notes` 요약(20~40줄)만 로드하여 읽기 전용으로 감사한다.
+- **12-Pass 상세 점검 체크리스트:**
+  - [ ] **Pass 1 — 패키징 · 도메인 모델 · 보안 입력 검증기:** `pyproject.toml`, `AGENTS.md`, `src/wg_setup/{__init__,__main__,models}.py` ↔ `tests/unit/test_models.py` — PEP 668 무의존성, `ExitCode`(`0/1/2/3/4/5/6/130`)·예외 계층, `repr=False` 시크릿 은닉, §4.3 입력 검증기 14종(INI/제어문자/`bool`·비-ASCII 숫자·IPv6 Zone ID·`--output` 끝 `/` 거부 및 예외 시크릿 비노출).
+  - [ ] **Pass 2 — 시스템 명령 추상화 & OS/런타임 어댑터:** `src/wg_setup/system.py` ↔ `tests/unit/test_system.py` — `SystemPaths` 격리·`is_system_config_dir` 심볼릭 링크 판정, `SubprocessCommandRunner`(`shell=False`, `DEVNULL`, `redact_input=True` 마스킹), `DryRunCommandRunner` readonly 가드 우회·`wg pubkey` 위임 경계, `install_packages` `stderr` 격리, `sysctl` 복구, `restore_service_state` 4가지 `(was_enabled, was_up)` 조합.
+  - [ ] **Pass 3 — 암호화 키 · `0700`/`0600` 원자적 I/O · 스냅샷/아카이브:** `src/wg_setup/crypto.py` ↔ `tests/unit/test_crypto.py` — RFC 4648 canonical 32바이트 WG 키 검증, 예외 체인 시크릿 비유출, `ensure_secure_dir` TOCTOU/심볼릭 링크·상위 권한 미변경, §4.5 `--output` 검사(`O_NOFOLLOW | O_NONBLOCK`, `lstat`/`fstat` `S_ISREG`, `fchmod(0o600)` 선행 후 `ftruncate(0)`), 비-`.conf` 임시파일 `finally` 삭제, `shutil.copy` 미사용, 스냅샷/아카이브 무결성.
+  - [ ] **Pass 4 — `wg0.conf` SSOT 파서 · 렌더러 · 정책 승계 · 스트립:** `src/wg_setup/config.py` ↔ `tests/unit/test_config.py` — §4.4 10개 `# WG_SETUP_*` 헤더 및 `PrivateKey`/`ListenPort` 검증·비유출, 피어 마커 상태 머신 및 `unmanaged`/커스텀 라인 무손실 왕복, `resolve_peer_allowed_ips` 승계/오버라이드(`full`+`--allowed-ips` `Exit 2`, `DNS=none` 생략, IPv6 `[...]:port`), `strip_wg_quick_directives` 대소문자 무관 9키 제거.
+  - [ ] **Pass 5 — 네트워크 탐지 · IP 할당 · 라우트 충돌 · 4대 소스 SSH 감지:** `src/wg_setup/network.py` ↔ `tests/unit/test_network.py` — §4.6 지연 IP 할당(`unmanaged` 호스트 비트 보존, 4096 초과 서브넷 점프 탐색, 삭제 IP 재사용, `/30`·`/126` 고갈 `Exit 4`), 라우트 충돌·NIC 정규식·공인 IP, 4대 소스 SSH 포트 탐지(`sshd_config` 재귀 `Include`/지역 `in_match_block`, `ssh.socket` `systemctl show` 확정 vs 폴백/`ListenStream=` 리셋, `ss -tlnp` `sshd`/`sshd-session` 정확 매칭, `SSH_CONNECTION`) 및 기본 `22`/감지 실패 경계.
+  - [ ] **Pass 6 — 방화벽 백엔드 · SSH 최우선 안전장치 · NAT · 스냅샷 롤백:** `src/wg_setup/firewall.py` ↔ `tests/unit/test_firewall.py` — `UFW -> NFTABLES -> IPTABLES -> NONE` 우선 탐지(`LC_ALL=C`), 목표 백엔드 NAT 및 `PostDown` `2>/dev/null || true`, 비활성 비간섭·빈 SSH 차단(`Exit 4`), `/etc/*` 시스템 파일 안전 교체, 백엔드별 SSH 최우선 역순 삽입(`ufw prepend`, `nft insert rule` 전 체인, `iptables -I INPUT 1`) 및 롤백 순서(`NONE -> NFTABLES` `systemctl disable --now nftables` 선행 포함).
+  - [ ] **Pass 7 — 서비스 코어 · Undo Engine · `init` 파이프라인:** `src/wg_setup/service.py` (L1–1986) ↔ `tests/unit/test_service.py` (L1–923) — `ExecutionContext` 모드 우선순위(`--dry-run` > `--output-only`, 비시스템 `--config-dir` 암묵적 `--output-only`), `UndoStack` LIFO·`SIGINT` 지연/복원·롤백 실패 시 `Exit 6` 최우선(`130`보다 우선)·스냅샷 정리 vs 보존, §5.6 `init --force` Step 0~6(`--auto-install-deps` 비롤백, Step 2 `Undo_RestoreServiceState` → Step 3 `Undo_RestoreFiles` 적재 순서, 영구 아카이브 보존, `verify_init`).
+  - [ ] **Pass 8 — 서비스 피어 파이프라인 (`peer add/remove/list/show/qr`):** `src/wg_setup/service.py` (L1987–3507) ↔ `tests/unit/test_service.py` (L924–1568) — `peer add`(이중 저장, `--output --force` 복구, `<DRY_RUN_SERVER_PUBLIC_KEY>`, `wg syncconf` 임시파일 `finally` 삭제, 원타임 실패 시 전체 롤백), `peer remove`(`--yes` 필수, `unmanaged` 차단, `--output-only` `wg` 불필요), `peer list`(ASCII 표 `stdout` vs 경고 `stderr`), `peer show`(고아 파일 차단, 마스킹 vs `--reveal-secrets`), `peer qr`(`stdin` 파이프, `utf8`/`ascii` 폴백, 비시스템 `apt-get` 금지).
+  - [ ] **Pass 9 — 대화형 `PromptIO` · 배너 · 대화형 `init` 흐름:** `src/wg_setup/prompts.py` (L1–1097) ↔ `tests/unit/test_prompts.py` (L1–1103) — `PromptIO` `stderr` 전용·7-bit ASCII·마스킹·`EOF` 취소, 4줄 Status Banner, `[y/d/N]` 루프 및 `confirm_non_tty_qr_output`, `run_interactive_init`(5개 질문 + 보안 프리셋, `--output-only` 방화벽/SSH/`apt-get` 생략, 라우트 충돌 재입력, `init -> first peer` 독립 트랜잭션 격리).
+  - [ ] **Pass 10 — 대화형 `peer` 흐름 & 단독 관리 메뉴 UX:** `src/wg_setup/prompts.py` (L1098–2119) ↔ `tests/unit/test_prompts.py` (L1104–1518) — `run_interactive_peer_add`(정책 승계/오버라이드, `[1]/[2]/[3]` 원타임 전달, `qrencode` 미설치 시스템/비시스템 분기, `execute_peer_add` 전 비-TTY QR 확인 선완료), `remove`/`show`/`qr` 0피어·스크롤백 경고, 단독 메뉴(`1~5, 0`) 암묵적 `--output-only` 전파 및 치명적 예외(`KeyboardInterrupt`/`Exit 6`/비-TTY QR) 전파 vs 일반 오류 복귀 경계.
+  - [ ] **Pass 11 — CLI 파서 · 비-TTY 가드 · 조기 검증 · 종료 코드 매핑:** `src/wg_setup/cli.py`, `src/wg_setup/__main__.py` ↔ `tests/unit/test_cli.py` — `argument_default=argparse.SUPPRESS` 부모 파서, 상호 배타 그룹, §5.3 비-TTY `stdin` 가드 및 읽기 전용 예외, 조기 검증 우선순위(`Exit 2` vs `4` vs `3`), `UNSET` 옵션/오버라이드 1:1 매핑, `main()` 전 예외 시크릿 마스킹·7-bit ASCII·종료 코드 완결성.
+  - [ ] **Pass 12 — 정적 불변식 스캔 · E2E · Cross-Module 계약 · 테스트 격리 · `SPEC.md` 전수 추적:** `tests/conftest.py`, `tests/integration/test_{init_and_peers,modes_and_security}_e2e.py`, `SPEC.md` + Pass 1~11 산출물 — 정적 패턴 스캔(`shell=True`, `shutil.copy`, `sudo`, `SystemPaths` 우회 경로, 비-7-bit ASCII, 비보안 파일 쓰기), 비공개(`_`) API 결합 및 중복 I/O·마스킹 구현 간 편차, 로컬 `MockRunner` 신뢰성·호스트 미변경 불변식, `SPEC.md` §4~§5 전수 추적 매트릭스 및 Finding 집계·중복 병합·False Positive 필터링.
+  - [ ] **Fix & Verify — 상향식 결함 수정 · 회귀 테스트 · Targeted Re-Audit:** 집계된 결함을 심각도(`P0` CRITICAL → `P1` HIGH → `P2` MEDIUM 전수, `P3` LOW 선택) 및 의존성 하향→상향 순서(`Tier 1~3` → `Tier 4` → `Tier 5` → `Tier 6`)로 수정하고 실패 재현 회귀 테스트 추가 후 수정 모듈·직결 상위 Pass 대상 Targeted Re-Audit 수행.
+- **심각도 분류 및 산출물 규약:**
+  - **심각도:** `P0`(보안/호스트 안전 경계 침해·평문 키 유출·`0600`/`0700` 위반·SSH 미보호·롤백 불가), `P1`(핵심 버그·`SPEC.md` 규약/`ExitCode`/`--dry-run`/LIFO/비-TTY 가드 위반), `P2`(엣지 케이스 누락·중복 구현 편차·7-bit ASCII/스트림 혼선·Mock 과신), `P3`(유지보수성·경미한 일관성).
+  - **Pass 리포트 규격:** `Verdict` (`PASS` | `PASS WITH NOTES` | `FAIL`), `Verified Matrix` (`[OK]`/`[GAP]`/`[BUG]`), `Findings` (`[ID, Severity, File:Line, SPEC Ref, Evidence, Suggested Fix & Test]`), `Handoff Notes`.
+- **완료 기준:**
+  - Pass 1~12 전수 감사 리포트 및 종합 추적 매트릭스 완료.
+  - `P0`·`P1`·`P2` 결함 0건(수정 완료 및 각 결함별 실패 재현 회귀 테스트 추가) 및 수정 범위 Targeted Re-Audit 승인.
+  - 전체 `pytest` 스위트(기존 184건 + Audit 신규 회귀 테스트, `python3 -m wg_setup` 포함) 100% 통과 및 호스트 미변경 확인.
+  - 필요 시 `AGENTS.md` `[프로젝트 현황]` 갱신 제안 검토.
 
 ## 3. 완료된 마일스톤
 

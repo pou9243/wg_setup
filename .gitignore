@@ -1,9 +1,48 @@
+# ===== Python build / cache =====
 __pycache__/
 *.py[cod]
 *$py.class
-.pytest_cache/
-.venv/
-venv/
 *.egg-info/
+.eggs/
 dist/
 build/
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+.coverage
+.coverage.*
+htmlcov/
+
+# ===== Virtual environments =====
+.venv/
+venv/
+env/
+
+# ===== WireGuard artifacts (prevent private key / config leaks) =====
+*.conf
+*.key
+privatekey
+publickey
+*.png
+*.tar
+*.tar.gz
+*.snapshot
+*.bak
+
+# ===== Secrets / local environment =====
+.env
+.env.*
+
+# ===== Personal agent settings (shared AGENTS.md and .agents/ are tracked) =====
+*.local.md
+
+# ===== Working notes (optional) =====
+/plans/
+
+# ===== Editor / OS =====
+.idea/
+.vscode/
+*.swp
+*~
+.DS_Store
+Thumbs.db
