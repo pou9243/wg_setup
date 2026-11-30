@@ -1,22 +1,24 @@
 # WireGuard Setup Script — AGENTS.md
 
-## [불변 규칙: 에이전트는 이 섹션을 수정하거나 삭제하지 말 것]
-1. **프로젝트 목표:** 복잡한 WireGuard 서버 구축·피어 관리를 안전하고 쉽게 자동화하는 재사용 도구 개발.
-2. **보안·안전 경계:**
-   - 실제 호스트의 `/etc/wireguard`, 방화벽, 네트워크 설정을 `sudo`로 직접 변경하지 않는다.
-   - 개인키 생성·출력 로직은 로그 유출 방지와 `0600` 권한을 강제한다.
-   - 방화벽 설정 코드에는 SSH 접속 차단을 막는 안전장치를 포함한다.
-3. **테스트 가능 설계:** 모든 기능은 대화형과 비대화형(`--non-interactive` + `--dry-run`)을 모두 지원하도록 작성한다.
-4. **AGENTS.md 업데이트 정책:**
-   - 아래 `[프로젝트 현황]` 섹션만 수정 제안을 할 수 있다.
-   - 새 기술 스택 결정, 디렉토리 변경, 검증 명령어 추가, 반복되는 함정(OS·방화벽 이슈)이 생겼을 때만 기능 마일스톤 완료 시점에 갱신을 제안한다.
-   - 일회성 작업 일지나 완료된 할 일 목록은 적지 않으며, 파일 전체 크기는 150줄 이내로 유지한다.
+## [Immutable Rules: Agents MUST NOT modify or delete this section]
+1. **Project Goal:** Develop a reusable tool that safely and easily automates complex WireGuard server setup and peer management.
+2. **Security & Safety Boundaries:**
+   - Agents MUST NOT directly modify the real host's `/etc/wireguard`, firewall, or network configuration using `sudo`.
+   - Private key generation and output logic MUST enforce log-leakage prevention and `0600` file permissions.
+   - Firewall configuration code MUST include safeguards that prevent locking out SSH access.
+3. **Testable Design:** All features MUST be written to support both interactive and non-interactive (`--non-interactive` + `--dry-run`) modes.
+4. **AGENTS.md Update Policy:**
+   - Agents MAY propose updates ONLY to the `[Project Status]` section below.
+   - Updates MUST ONLY be proposed upon completion of a feature milestone and ONLY when a new tech stack decision, directory change, new verification command, or recurring pitfall (OS/firewall issue) arises.
+   - One-off work logs or completed to-do lists MUST NOT be recorded here, and the total file length MUST be kept within 150 lines.
+5. **Communication Language Policy:**
+   - Agents MUST communicate with the user in the language used by the user. All code, comments, documentation, and commit messages MUST be written in English.
 
 ---
 
-## [프로젝트 현황: 마일스톤 완료 시 에이전트가 업데이트 제안]
-- **선택된 기술 스택:** Python 3.10+ (표준 라이브러리 중심, QR 출력: `qrencode`)
-- **지원 타깃 OS:** Ubuntu 22.04 / 24.04, Debian 12 (초기 확정, 추후 확장 가능)
-- **핵심 디렉토리 구조:** `src/wg_setup/`, `tests/{unit,integration}/`, `pyproject.toml`
-- **검증 명령어:** `pytest` (호스트 미변경, `--config-dir` 및 Mock Runner 격리 필수)
-- **알려진 주의사항 / 설계 결정:** 런타임 PyPI 무의존(PEP 668 대응), `wg0.conf` SSOT, 활성 방화벽만 수정 + SSH 포트 선감지 후 적용
+## [Project Status: Agent proposes updates upon milestone completion]
+- **Selected Tech Stack:** Python 3.10+ (standard library-focused, QR output: `qrencode`)
+- **Supported Target OS:** Ubuntu 22.04 / 24.04, Debian 12 (initially finalized; extensible in the future)
+- **Core Directory Structure:** `src/wg_setup/`, `tests/{unit,integration}/`, `pyproject.toml`
+- **Verification Command:** `pytest` (host MUST NOT be modified; `--config-dir` and Mock Runner isolation REQUIRED)
+- **Known Caveats / Design Decisions:** Zero runtime PyPI dependencies (PEP 668 compliant), `wg0.conf` SSOT, modify active firewalls only + detect SSH ports prior to applying rules
