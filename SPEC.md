@@ -4,22 +4,16 @@
 - **Goal:** A reusable CLI tool to easily deploy a WireGuard VPN server on Linux servers and add, remove, and issue QR codes for peers (clients).
 - **Non-Goals (Not Implemented for Now):** Web UI dashboard, Windows server support, multi-VPN hub-and-spoke clustering.
 
-## 2. Current Milestone (M13: Release Candidate — End-User README, Public Repository Hygiene & Release Finalization) [Release Candidate]
-
-### M13: Release Candidate — End-User README, Public Repository Hygiene & Release Finalization *(Planned — Release Candidate)*
-- **Goal:** Prepare the M12-audited Release Candidate (`v0.1.0-rc`) for public Git repository publication by organizing and writing the end-user `README.md`, auditing which files should be included in or excluded from the public repository, and completing final release preparations.
-- **Prerequisites:** M1 ~ M12 *(all core features implemented and M12 12-Pass comprehensive audit & defect fixes completed)*
-- **Release Readiness Checklist:**
-  - [ ] **End-User `README.md` Content Structure:** Organize and confirm all items to include for end users (project overview & supported OS, prerequisites & PEP 668 zero-dependency installation, quick start, interactive standalone menu vs. CLI subcommand examples, `--dry-run` / `--output-only` / `--non-interactive` modes, security & SSH top-priority firewall safeguards, Undo Stack rollback behavior, exit code table, troubleshooting, and license).
-  - [ ] **Author End-User `README.md`:** Write a clear, concise English `README.md` accurately reflecting all implemented CLI commands, flags, defaults, permissions (`0700`/`0600`), and safety guarantees in `SPEC.md` §4–§5.
-  - [ ] **Public Git Repository File Audit & Hygiene:** Review every tracked and untracked file in the workspace to classify public release files vs. internal/non-public files (e.g., `.agents/`, `plans/`, `SPEC.md`, `AGENTS.md`, `.gitignore`, caches, WireGuard/secret artifacts), and apply approved exclusions/cleanup.
-  - [ ] **Final Release Preparations:** Verify `pyproject.toml` packaging metadata (`version`, `readme`, `license`, `description`, `console_scripts`), `LICENSE` consistency, CLI `--help` polish, isolated install/entrypoint smoke verification, clean Git working tree, and final full test suite pass.
-- **Completion Criteria:**
-  - End-user `README.md` completed and verified against actual CLI behavior and `SPEC.md`.
-  - Public repository file inclusion/exclusion rules finalized and applied (no unintended internal or sensitive files exposed).
-  - Packaging metadata and final release checks verified with 100% test pass rate and host non-modification.
+## 2. Current Milestone (`v0.1.0` Released — Ready for Next Milestone) [Released]
+- **Current Release Status:** `v0.1.0` (`M1`–`M13` completed; verified with 232 tests / 441 subtests passing, isolated wheel installation & entrypoint smoke checks passing, and host non-modification confirmed).
+- **Next Steps:** Select and promote the next milestone from §7 Backlog / Future Ideas when ready for `v0.2.0` development.
 
 ## 3. Completed Milestones
+
+### M13: Release `v0.1.0` — End-User README, Public Repository Hygiene & Release Finalization *(Completed)*
+- [x] Authored end-user `README.md` (AI-generated code disclaimer, features, requirements, PEP 668 zero-dependency installation options, quick start, complete CLI reference, client connection guides, execution modes/stream separation, safety design notes, rollback/backups, exit code table, troubleshooting, trademark notice, and MIT license) and aligned CLI `--help` text with actual behavior and `SPEC.md` §4–§5.
+- [x] Audited all 35 tracked files, ignored/untracked local files, and Git history for secrets, SSH keys, host/path leaks, and build/test leftovers; confirmed zero sensitive key/secret leaks and retained the current repository layout per user review.
+- [x] Verified `pyproject.toml` packaging metadata (added `readme = "README.md"`, confirmed `version = "0.1.0"`, `license = "MIT"`, `license-files = ["LICENSE"]`, zero runtime dependencies, and `wg-setup` console script), confirmed `LICENSE` consistency, passed isolated wheel install + 12 entrypoint smoke checks (`wg-setup`, `python -m wg_setup`, `PYTHONPATH=src python3 -m wg_setup`, `--dry-run`, Exit `2` guards, and implicit `--output-only` `0700`/`0600` lifecycle), and passed the full test suite (`232 passed, 441 subtests passed`, host unmodified).
 
 ### M12: 12-Pass Comprehensive Code Audit, Defect Fixes & Regression Verification *(Completed)*
 - [x] Completed 12-Pass (5-Wave context-isolated) static and cross-module audit across `pyproject.toml`, `AGENTS.md`, `SPEC.md`, all 11 modules in `src/wg_setup/`, `tests/conftest.py`, 9 unit test modules, and 2 integration E2E suites; confirmed zero `P0` host-safety/security violations (zero `shell=True`, `shutil.copy*`, `sudo`, or external HTTP calls), filtered 2 False Positives, and cataloged 4 `P1`, 34 `P2`, and 9 optional `P3` items.
