@@ -19,8 +19,8 @@
 ---
 
 ## [Project Status: Agent proposes updates upon milestone completion]
-- **Selected Tech Stack:** Python 3.10+ (standard library-focused, QR output: `qrencode`)
-- **Supported Target OS:** Ubuntu 22.04 / 24.04, Debian 12 (initially finalized; extensible in the future)
+- **Selected Tech Stack:** Python 3.10+ (standard library-focused, QR output: `qrencode`; EL9 uses AppStream `python3.11`/`3.12`)
+- **Supported Target OS:** Ubuntu 22.04 / 24.04, Debian 12, RHEL 9 / 10, Rocky Linux 9 / 10, AlmaLinux 9 / 10, Oracle Linux 9 / 10, CentOS Stream 9 / 10, Fedora 40+
 - **Core Directory Structure:** `src/wg_setup/`, `tests/{unit,integration}/`, `pyproject.toml`
 - **Verification Command:** `pytest` (host MUST NOT be modified; `--config-dir` and Mock Runner isolation REQUIRED)
-- **Known Caveats / Design Decisions:** Zero runtime PyPI dependencies (PEP 668 compliant), `wg0.conf` SSOT, modify active firewalls only + detect SSH ports prior to applying rules
+- **Known Caveats / Design Decisions:** Zero runtime PyPI dependencies (PEP 668 compliant), `wg0.conf` SSOT, modify active firewalls only (`ufw` -> `firewalld` -> `nftables` -> `iptables`) + detect SSH ports (`ssh.socket`/`sshd.socket`) prior to applying rules, conservative `dnf`/EPEL policy (no silent third-party repo enablement), SELinux best-effort `restorecon`
