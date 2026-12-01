@@ -13,7 +13,8 @@
    - One-off work logs or completed to-do lists MUST NOT be recorded here, and the total file length MUST be kept within 150 lines.
 5. **Communication Language Policy:**
    - Agents MUST communicate with the user in the language used by the user. All code, comments, documentation, and commit messages MUST be written in English.
-
+6. **Branch Isolation Policy:**
+   - Agents MUST NOT directly modify, commit to, or push to the main branch. All modifications and changes MUST be performed exclusively on the branch active in the current conversation session.
 ---
 
 ## [Project Status: Agent proposes updates upon milestone completion]
