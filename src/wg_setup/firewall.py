@@ -5,6 +5,7 @@ from __future__ import annotations
 from collections.abc import Callable, Sequence
 from dataclasses import dataclass, field
 import errno
+import hashlib
 import json
 import os
 from pathlib import Path
@@ -69,6 +70,12 @@ _UFW_MIN_VERSION = (0, 36)
 _NFT_ALLOWED_FAMILIES = frozenset({"inet", "ip", "ip6"})
 _NFT_ALLOWED_HOOKS = frozenset({"input", "forward"})
 _FIREWALLD_ZONE_NAME_RE = re.compile(r"[a-zA-Z0-9][a-zA-Z0-9_.-]{0,63}", re.ASCII)
+_FIREWALLD_POLICY_TARGET_RE = re.compile(r"^\s*target\s*:\s*(\S+)\s*$", re.IGNORECASE)
+_FIREWALLD_MAX_NAME_LEN = 17
+_FIREWALLD_DEFAULT_DIR_MODE = 0o750
+_FIREWALLD_DEFAULT_FILE_MODE = 0o644
+_FIREWALLD_SCOPED_SUBDIRS: tuple[str, ...] = ("zones", "policies")
+_FIREWALLD_MANAGED_SUFFIXES: tuple[str, ...] = (".xml", ".xml.old")
 _VALID_OS_FAMILIES = frozenset({"debian", "rhel", "unknown"})
 
 
@@ -119,6 +126,24 @@ class _FileSnapshot:
     existed: bool
     mode: int
     snapshot_path: Path | None = None
+
+
+@dataclass(frozen=True)
+class _DirSnapshot:
+    """Captured existence and permissions of a host firewalld directory."""
+
+    target_path: Path
+    existed: bool
+    mode: int
+
+
+@dataclass(frozen=True)
+class _FirewalldSnapshot:
+    """Captured directory modes, scoped XML files, and manifest path under /etc/firewalld."""
+
+    dir_snaps: tuple[_DirSnapshot, ...]
+    file_snaps: tuple[_FileSnapshot, ...]
+    manifest_path: Path | None = None
 
 
 def _run_probe(
@@ -271,6 +296,159 @@ def _parse_firewalld_active_zones(stdout: str) -> dict[str, list[str]]:
             zones.setdefault(current_zone, [])
 
     return zones
+
+
+def _derive_firewalld_names(iface: str) -> tuple[str, str]:
+    """Derive safe, collision-resistant firewalld zone and policy names (<= 17 ASCII chars)."""
+    valid_iface = validate_interface_name(iface)
+    needs_sanitize = ("." in valid_iface) or ("+" in valid_iface)
+    digest = hashlib.sha256(valid_iface.encode("ascii")).hexdigest()[:6]
+    sanitized_stem = (
+        valid_iface.replace(".", "-").replace("+", "-")[:6].rstrip("-") or "wg"
+    )
+    direct_zone = f"wg-setup-{valid_iface}"
+    zone_name = (
+        direct_zone
+        if not needs_sanitize and len(direct_zone) <= _FIREWALLD_MAX_NAME_LEN
+        else f"wgz-{sanitized_stem}-{digest}"
+    )
+    direct_policy = f"wg-fwd-{valid_iface}"
+    policy_name = (
+        direct_policy
+        if not needs_sanitize and len(direct_policy) <= _FIREWALLD_MAX_NAME_LEN
+        else f"wgf-{sanitized_stem}-{digest}"
+    )
+    return (zone_name, policy_name)
+
+
+def _build_firewalld_ssh_rich_rule(ssh_port: int) -> str:
+    """Render top-priority firewalld rich rule permitting SSH TCP traffic."""
+    valid_port = validate_port(ssh_port, "SSH port")
+    return f'rule priority="-32768" port port="{valid_port}" protocol="tcp" accept'
+
+
+def _parse_firewalld_name_list(stdout: str) -> set[str]:
+    """Parse space/newline-separated firewalld zone or policy names."""
+    names: set[str] = set()
+    for token in stdout.split():
+        valid_name = _validate_firewalld_zone_name(token)
+        if valid_name is not None:
+            names.add(valid_name)
+    return names
+
+
+def _parse_firewalld_policy_target(stdout: str) -> str | None:
+    """Extract uppercase target value from 'firewall-cmd --info-policy' output."""
+    for line in stdout.splitlines():
+        if _has_control_char(line):
+            continue
+        match = _FIREWALLD_POLICY_TARGET_RE.match(line)
+        if match is not None:
+            return match.group(1).strip().upper()
+    return None
+
+
+def _query_firewalld_bool(
+    system: SystemAdapter,
+    base_cmd: Sequence[str],
+    extra_args: Sequence[str],
+) -> bool:
+    """Execute a firewalld --query-* command and return True only when rc=0 and stdout='yes'."""
+    res = system.runner.run([*base_cmd, *extra_args], check=False, env=_LC_ALL_C)
+    return res.returncode == 0 and res.stdout.strip().lower() == "yes"
+
+
+def _get_firewalld_zone_of_interface(
+    system: SystemAdapter,
+    base_cmd: Sequence[str],
+    iface_or_nic: str,
+) -> str | None:
+    """Query the firewalld zone bound to iface_or_nic, returning None if unbound or invalid."""
+    res = system.runner.run(
+        [*base_cmd, f"--get-zone-of-interface={iface_or_nic}"],
+        check=False,
+        env=_LC_ALL_C,
+    )
+    if res.returncode != 0:
+        return None
+    return _parse_firewalld_default_zone(res.stdout)
+
+
+def _resolve_firewalld_zones(
+    system: SystemAdapter,
+    *,
+    enabling_from_inactive: bool,
+    ext_nic: str,
+    iface_zone: str,
+) -> tuple[str, list[str]]:
+    """Resolve egress zone and sorted target INPUT zones for active or offline firewalld."""
+    if enabling_from_inactive:
+        offline_cmd = ["firewall-offline-cmd"]
+        def_res = system.runner.run(
+            [*offline_cmd, "--get-default-zone"],
+            check=False,
+            env=_LC_ALL_C,
+        )
+        default_zone = (
+            _parse_firewalld_default_zone(def_res.stdout)
+            if def_res.returncode == 0
+            else None
+        )
+        egress_zone = _get_firewalld_zone_of_interface(system, offline_cmd, ext_nic)
+        if egress_zone is None:
+            egress_zone = default_zone
+        if egress_zone is None:
+            raise ExecutionError(
+                "Unable to determine firewalld egress zone or default zone in offline mode."
+            )
+        input_zones_set: set[str] = {egress_zone}
+        if default_zone is not None:
+            input_zones_set.add(default_zone)
+        if iface_zone != egress_zone:
+            input_zones_set.discard(iface_zone)
+        return (egress_zone, sorted(input_zones_set))
+
+    egress_zone = _get_firewalld_zone_of_interface(system, ["firewall-cmd"], ext_nic)
+    if egress_zone is None:
+        egress_zone = _get_firewalld_zone_of_interface(
+            system,
+            ["firewall-cmd", "--permanent"],
+            ext_nic,
+        )
+
+    def_res = system.runner.run(
+        ["firewall-cmd", "--get-default-zone"],
+        check=False,
+        env=_LC_ALL_C,
+    )
+    default_zone = (
+        _parse_firewalld_default_zone(def_res.stdout)
+        if def_res.returncode == 0
+        else None
+    )
+    if egress_zone is None:
+        egress_zone = default_zone
+    if egress_zone is None:
+        raise ExecutionError(
+            "Unable to determine firewalld egress zone or default zone."
+        )
+
+    active_res = system.runner.run(
+        ["firewall-cmd", "--get-active-zones"],
+        check=False,
+        env=_LC_ALL_C,
+    )
+    if active_res.returncode != 0:
+        raise ExecutionError(
+            f"Failed to query active firewalld zones (exit code {active_res.returncode})."
+        )
+    active_map = _parse_firewalld_active_zones(active_res.stdout)
+    input_zones_set = set(active_map.keys()) | {egress_zone}
+    if default_zone is not None:
+        input_zones_set.add(default_zone)
+    if iface_zone not in active_map and iface_zone != egress_zone:
+        input_zones_set.discard(iface_zone)
+    return (egress_zone, sorted(input_zones_set))
 
 
 def _is_existing_system_regular_file(path: Path) -> bool:
@@ -582,7 +760,73 @@ def _normalize_ssh_ports(ssh_ports: Sequence[int]) -> list[int]:
     return sorted({validate_port(port, "SSH port") for port in ssh_ports})
 
 
-def _ensure_parent_dir_without_chmod(parent: Path) -> None:
+def _inspect_system_dir(path: Path) -> tuple[bool, int]:
+    """Verify path is a non-symlink directory via lstat+O_DIRECTORY|O_NOFOLLOW and return mode."""
+    try:
+        lst = os.lstat(path)
+    except FileNotFoundError:
+        return (False, _FIREWALLD_DEFAULT_DIR_MODE)
+    except NotADirectoryError as exc:
+        raise ExecutionError(f"System directory ancestor is not a directory: {path}") from exc
+    except OSError as exc:
+        if exc.errno in (errno.ELOOP, errno.ENOTDIR):
+            raise ExecutionError(f"Refusing unsafe system directory: {path}") from exc
+        raise ExecutionError(f"Failed to inspect system directory {path}: {exc}") from exc
+
+    if stat.S_ISLNK(lst.st_mode) or not stat.S_ISDIR(lst.st_mode):
+        raise ExecutionError(f"Refusing symlink or non-directory system path: {path}")
+
+    try:
+        fd = os.open(path, os.O_RDONLY | _O_DIRECTORY | _O_NOFOLLOW)
+    except FileNotFoundError:
+        return (False, _FIREWALLD_DEFAULT_DIR_MODE)
+    except OSError as exc:
+        if exc.errno in (errno.ELOOP, errno.ENOTDIR, errno.EISDIR, errno.ENXIO):
+            raise ExecutionError(f"Refusing symlink or non-directory system path: {path}") from exc
+        raise ExecutionError(f"Failed to open system directory {path}: {exc}") from exc
+
+    try:
+        fst = os.fstat(fd)
+        if not stat.S_ISDIR(fst.st_mode) or fst.st_ino != lst.st_ino or fst.st_dev != lst.st_dev:
+            raise ExecutionError(f"Refusing replaced or non-directory system path: {path}")
+        return (True, stat.S_IMODE(fst.st_mode))
+    except OSError as exc:
+        raise ExecutionError(f"Failed to verify system directory {path}: {exc}") from exc
+    finally:
+        os.close(fd)
+
+
+def _fchmod_system_dir(path: Path, mode: int) -> None:
+    """Apply exact permissions to an existing non-symlink directory via O_DIRECTORY|O_NOFOLLOW."""
+    try:
+        lst = os.lstat(path)
+    except OSError as exc:
+        if exc.errno in (errno.ELOOP, errno.ENOTDIR):
+            raise ExecutionError(f"Refusing unsafe system directory: {path}") from exc
+        raise ExecutionError(f"Failed to inspect system directory {path}: {exc}") from exc
+
+    if stat.S_ISLNK(lst.st_mode) or not stat.S_ISDIR(lst.st_mode):
+        raise ExecutionError(f"Refusing symlink or non-directory system path: {path}")
+
+    try:
+        fd = os.open(path, os.O_RDONLY | _O_DIRECTORY | _O_NOFOLLOW)
+    except OSError as exc:
+        if exc.errno in (errno.ELOOP, errno.ENOTDIR, errno.EISDIR, errno.ENXIO):
+            raise ExecutionError(f"Refusing symlink or non-directory system path: {path}") from exc
+        raise ExecutionError(f"Failed to open system directory {path}: {exc}") from exc
+
+    try:
+        fst = os.fstat(fd)
+        if not stat.S_ISDIR(fst.st_mode) or fst.st_ino != lst.st_ino or fst.st_dev != lst.st_dev:
+            raise ExecutionError(f"Refusing replaced or non-directory system path: {path}")
+        os.fchmod(fd, mode)
+    except OSError as exc:
+        raise ExecutionError(f"Failed to set permissions on system directory {path}: {exc}") from exc
+    finally:
+        os.close(fd)
+
+
+def _ensure_parent_dir_without_chmod(parent: Path, *, create_mode: int = 0o755) -> None:
     """Verify/create parent directories without changing permissions of existing ancestors."""
     try:
         lst = os.lstat(parent)
@@ -619,17 +863,19 @@ def _ensure_parent_dir_without_chmod(parent: Path) -> None:
 
     for missing_dir in reversed(to_create):
         try:
-            os.mkdir(missing_dir, 0o755)
+            os.mkdir(missing_dir, create_mode)
         except FileExistsError:
             lst = os.lstat(missing_dir)
             if stat.S_ISLNK(lst.st_mode) or not stat.S_ISDIR(lst.st_mode):
                 raise ExecutionError(f"Refusing symlink or non-directory ancestor: {missing_dir}")
         except OSError as exc:
             raise ExecutionError(f"Failed to create directory {missing_dir}: {exc}") from exc
+        else:
+            _fchmod_system_dir(missing_dir, create_mode)
 
 
-def _safe_read_system_file(path: Path) -> tuple[bool, str | None, int | None]:
-    """Read a host system file via lstat + O_NOFOLLOW|O_NONBLOCK + fstat(S_ISREG)."""
+def _safe_read_system_bytes(path: Path) -> tuple[bool, bytes | None, int | None]:
+    """Read raw bytes from a host system file via lstat + O_NOFOLLOW|O_NONBLOCK + fstat(S_ISREG)."""
     try:
         parent_lst = os.lstat(path.parent)
     except FileNotFoundError:
@@ -683,6 +929,14 @@ def _safe_read_system_file(path: Path) -> tuple[bool, str | None, int | None]:
     finally:
         os.close(fd)
 
+    return (True, raw_bytes, mode)
+
+
+def _safe_read_system_file(path: Path) -> tuple[bool, str | None, int | None]:
+    """Read a UTF-8 host system file via lstat + O_NOFOLLOW|O_NONBLOCK + fstat(S_ISREG)."""
+    existed, raw_bytes, mode = _safe_read_system_bytes(path)
+    if not existed or raw_bytes is None:
+        return (False, None, None)
     try:
         return (True, raw_bytes.decode("utf-8"), mode)
     except UnicodeDecodeError as exc:
@@ -704,9 +958,15 @@ def _inspect_system_target_regular(path: Path) -> None:
         raise ExecutionError(f"Refusing symlink or non-regular system file target: {path}")
 
 
-def _atomic_replace_system_file(path: Path, content: str, *, mode: int = 0o644) -> None:
-    """Atomically write/replace a host system file without modifying parent dir permissions."""
-    _ensure_parent_dir_without_chmod(path.parent)
+def _atomic_replace_system_bytes(
+    path: Path,
+    content: bytes,
+    *,
+    mode: int = 0o644,
+    dir_create_mode: int = 0o755,
+) -> None:
+    """Atomically write/replace raw bytes in a host system file without chmodding existing dirs."""
+    _ensure_parent_dir_without_chmod(path.parent, create_mode=dir_create_mode)
     _inspect_system_target_regular(path)
 
     try:
@@ -731,10 +991,9 @@ def _atomic_replace_system_file(path: Path, content: str, *, mode: int = 0o644) 
         if not stat.S_ISREG(fst.st_mode):
             raise ExecutionError(f"Refusing non-regular temporary file {tmp_path}")
         os.fchmod(fd, mode)
-        encoded = content.encode("utf-8")
-        view = memoryview(encoded)
+        view = memoryview(content)
         written = 0
-        while written < len(encoded):
+        while written < len(content):
             chunk_written = os.write(fd, view[written:])
             if chunk_written <= 0:
                 raise ExecutionError(f"Short write while writing temporary file {tmp_path}")
@@ -767,6 +1026,22 @@ def _atomic_replace_system_file(path: Path, content: str, *, mode: int = 0o644) 
         raise
     finally:
         os.close(dir_fd)
+
+
+def _atomic_replace_system_file(
+    path: Path,
+    content: str,
+    *,
+    mode: int = 0o644,
+    dir_create_mode: int = 0o755,
+) -> None:
+    """Atomically write/replace a UTF-8 host system file without modifying parent permissions."""
+    _atomic_replace_system_bytes(
+        path,
+        content.encode("utf-8"),
+        mode=mode,
+        dir_create_mode=dir_create_mode,
+    )
 
 
 def _safe_unlink_system_file(path: Path) -> bool:
@@ -844,6 +1119,244 @@ def _restore_system_file(snap: _FileSnapshot) -> None:
         raise ExecutionError(f"Missing snapshot file for {snap.target_path}")
     content = read_secure_file(snap.snapshot_path)
     _atomic_replace_system_file(snap.target_path, content, mode=snap.mode)
+
+
+def _is_scoped_firewalld_filename(name: str, *, is_top_level: bool) -> bool:
+    """Return True for scoped firewalld configuration filenames."""
+    if is_top_level and name == "firewalld.conf":
+        return True
+    return name.endswith(_FIREWALLD_MANAGED_SUFFIXES)
+
+
+def _write_snapshot_blob_bytes(dest_path: Path, raw_bytes: bytes) -> None:
+    """Create a 0600 snapshot blob via O_CREAT|O_EXCL|O_NOFOLLOW|O_NONBLOCK and fsync."""
+    flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL | _O_NOFOLLOW | _O_NONBLOCK
+    fd: int | None = None
+    created = False
+    try:
+        try:
+            fd = os.open(dest_path, flags, 0o600)
+            created = True
+        except OSError as exc:
+            if exc.errno in (errno.ELOOP, errno.EISDIR, errno.ENXIO):
+                raise ExecutionError(f"Refusing unsafe snapshot path: {dest_path}") from exc
+            raise ExecutionError(f"Failed to create snapshot blob {dest_path}: {exc}") from exc
+
+        fst = os.fstat(fd)
+        if not stat.S_ISREG(fst.st_mode):
+            raise ExecutionError(f"Refusing non-regular snapshot blob: {dest_path}")
+        os.fchmod(fd, 0o600)
+        view = memoryview(raw_bytes)
+        written = 0
+        while written < len(raw_bytes):
+            chunk_written = os.write(fd, view[written:])
+            if chunk_written <= 0:
+                raise ExecutionError(f"Short write while writing snapshot blob {dest_path}")
+            written += chunk_written
+        os.fsync(fd)
+    except BaseException as exc:
+        if fd is not None:
+            try:
+                os.close(fd)
+            except OSError:
+                pass
+            fd = None
+        if created:
+            try:
+                lst = os.lstat(dest_path)
+                if stat.S_ISREG(lst.st_mode):
+                    os.unlink(dest_path)
+            except OSError:
+                pass
+        if isinstance(exc, OSError):
+            raise ExecutionError(f"Failed to write snapshot blob {dest_path}: {exc}") from exc
+        raise
+    finally:
+        if fd is not None:
+            os.close(fd)
+
+
+def _snapshot_firewalld_state(
+    firewalld_dir: Path,
+    snap_root: Path,
+) -> _FirewalldSnapshot:
+    """Snapshot /etc/firewalld directory modes and scoped XML/conf files with 0600 blobs."""
+    zones_dir = firewalld_dir / _FIREWALLD_SCOPED_SUBDIRS[0]
+    policies_dir = firewalld_dir / _FIREWALLD_SCOPED_SUBDIRS[1]
+    scoped_dirs: tuple[tuple[Path, bool], ...] = (
+        (firewalld_dir, True),
+        (zones_dir, False),
+        (policies_dir, False),
+    )
+
+    dir_snaps: list[_DirSnapshot] = []
+    file_snaps: list[_FileSnapshot] = []
+    blob_idx = 0
+
+    for dir_path, is_top_level in scoped_dirs:
+        existed, dir_mode = _inspect_system_dir(dir_path)
+        dir_snaps.append(
+            _DirSnapshot(target_path=dir_path, existed=existed, mode=dir_mode)
+        )
+        if not existed:
+            continue
+
+        with os.scandir(dir_path) as it:
+            entries = sorted(it, key=lambda item: item.name)
+
+        for entry in entries:
+            if not _is_scoped_firewalld_filename(entry.name, is_top_level=is_top_level):
+                continue
+            entry_path = dir_path / entry.name
+            read_ok, raw_bytes, file_mode = _safe_read_system_bytes(entry_path)
+            if not read_ok or raw_bytes is None:
+                continue
+            blob_path = snap_root / f"fwd_{blob_idx:04d}.bak"
+            _write_snapshot_blob_bytes(blob_path, raw_bytes)
+            blob_idx += 1
+            file_snaps.append(
+                _FileSnapshot(
+                    target_path=entry_path,
+                    existed=True,
+                    mode=file_mode if file_mode is not None else _FIREWALLD_DEFAULT_FILE_MODE,
+                    snapshot_path=blob_path,
+                )
+            )
+
+    manifest_data = {
+        "firewalld_dir": str(firewalld_dir),
+        "dirs": [
+            {
+                "target_path": str(ds.target_path),
+                "existed": ds.existed,
+                "mode": ds.mode,
+            }
+            for ds in dir_snaps
+        ],
+        "files": [
+            {
+                "target_path": str(fs.target_path),
+                "mode": fs.mode,
+                "blob": str(fs.snapshot_path) if fs.snapshot_path is not None else None,
+            }
+            for fs in file_snaps
+        ],
+    }
+    manifest_path = atomic_write_secure_file(
+        snap_root / "firewalld_manifest.json",
+        json.dumps(manifest_data, indent=2, sort_keys=True) + "\n",
+        mode=0o600,
+        allow_overwrite=True,
+        config_dir=snap_root,
+        check_managed_dir=True,
+    )
+    return _FirewalldSnapshot(
+        dir_snaps=tuple(dir_snaps),
+        file_snaps=tuple(file_snaps),
+        manifest_path=manifest_path,
+    )
+
+
+def _restore_firewalld_state(
+    firewalld_dir: Path,
+    snapshot: _FirewalldSnapshot,
+) -> tuple[list[Path], list[str]]:
+    """Restore firewalld directories/files preserving modes and unlinking new XML files."""
+    restored_existing_files: list[Path] = []
+    errors: list[str] = []
+
+    for dir_snap in snapshot.dir_snaps:
+        if not dir_snap.existed:
+            continue
+        try:
+            existed_now, _ = _inspect_system_dir(dir_snap.target_path)
+            if not existed_now:
+                _ensure_parent_dir_without_chmod(
+                    dir_snap.target_path,
+                    create_mode=dir_snap.mode,
+                )
+                _fchmod_system_dir(dir_snap.target_path, dir_snap.mode)
+        except BaseException as exc:
+            errors.append(str(exc))
+
+    snap_paths_set: set[Path] = set()
+    for file_snap in snapshot.file_snaps:
+        snap_paths_set.add(file_snap.target_path)
+        if not file_snap.existed:
+            continue
+        if file_snap.snapshot_path is None:
+            errors.append(f"Missing snapshot blob for {file_snap.target_path}")
+            continue
+        try:
+            read_ok, raw_bytes, _ = _safe_read_system_bytes(file_snap.snapshot_path)
+            if not read_ok or raw_bytes is None:
+                errors.append(f"Snapshot blob missing for {file_snap.target_path}")
+                continue
+            _atomic_replace_system_bytes(
+                file_snap.target_path,
+                raw_bytes,
+                mode=file_snap.mode,
+                dir_create_mode=_FIREWALLD_DEFAULT_DIR_MODE,
+            )
+            restored_existing_files.append(file_snap.target_path)
+        except BaseException as exc:
+            errors.append(str(exc))
+
+    zones_dir = firewalld_dir / _FIREWALLD_SCOPED_SUBDIRS[0]
+    policies_dir = firewalld_dir / _FIREWALLD_SCOPED_SUBDIRS[1]
+    for dir_path in (firewalld_dir, zones_dir, policies_dir):
+        try:
+            existed_now, _ = _inspect_system_dir(dir_path)
+        except BaseException as exc:
+            errors.append(str(exc))
+            continue
+        if not existed_now:
+            continue
+        try:
+            with os.scandir(dir_path) as it:
+                entries = sorted(it, key=lambda item: item.name)
+        except OSError as exc:
+            errors.append(f"Failed to scan firewalld directory {dir_path}: {exc}")
+            continue
+        for entry in entries:
+            if not entry.name.endswith(_FIREWALLD_MANAGED_SUFFIXES):
+                continue
+            entry_path = dir_path / entry.name
+            if entry_path in snap_paths_set:
+                continue
+            try:
+                _safe_unlink_system_file(entry_path)
+            except BaseException as exc:
+                errors.append(str(exc))
+
+    for dir_snap in reversed(snapshot.dir_snaps):
+        try:
+            existed_now, _ = _inspect_system_dir(dir_snap.target_path)
+        except BaseException as exc:
+            errors.append(str(exc))
+            continue
+        if not existed_now:
+            continue
+        if dir_snap.existed:
+            try:
+                _fchmod_system_dir(dir_snap.target_path, dir_snap.mode)
+            except BaseException as exc:
+                errors.append(str(exc))
+        else:
+            try:
+                with os.scandir(dir_snap.target_path) as it:
+                    is_empty = next(it, None) is None
+                if is_empty:
+                    os.rmdir(dir_snap.target_path)
+                else:
+                    _fchmod_system_dir(
+                        dir_snap.target_path,
+                        _FIREWALLD_DEFAULT_DIR_MODE,
+                    )
+            except BaseException as exc:
+                errors.append(str(exc))
+
+    return (restored_existing_files, errors)
 
 
 def _ensure_ufw_ipv6_enabled(content: str | None) -> tuple[str, bool]:
@@ -1202,23 +1715,12 @@ class FirewallManager:
             return preview
 
         if target_backend == FirewallBackend.FIREWALLD:
+            iface_zone, fwd_policy = _derive_firewalld_names(iface)
             cmd_prefix = (
                 "firewall-offline-cmd"
                 if enabling_from_inactive
                 else "firewall-cmd --permanent"
             )
-            target_zones: list[str] = []
-            for zone_name in state.firewalld_active_zones:
-                if zone_name not in target_zones:
-                    target_zones.append(zone_name)
-            if (
-                state.firewalld_default_zone is not None
-                and state.firewalld_default_zone not in target_zones
-            ):
-                target_zones.append(state.firewalld_default_zone)
-            if not target_zones:
-                target_zones = ["<target_zone>"]
-
             egress_zone: str | None = None
             for zone_name, nics in state.firewalld_active_zones.items():
                 if ext_nic in nics:
@@ -1227,26 +1729,40 @@ class FirewallManager:
             if egress_zone is None:
                 egress_zone = state.firewalld_default_zone or "<egress_zone>"
 
+            concrete_zones: set[str] = set(state.firewalld_active_zones.keys())
+            if state.firewalld_default_zone is not None:
+                concrete_zones.add(state.firewalld_default_zone)
+            if egress_zone != "<egress_zone>":
+                concrete_zones.add(egress_zone)
+            if (
+                iface_zone not in state.firewalld_active_zones
+                and iface_zone != egress_zone
+            ):
+                concrete_zones.discard(iface_zone)
+            target_zones = (
+                sorted(concrete_zones) if concrete_zones else ["<target_zone>"]
+            )
+
             for zone_name in target_zones:
                 for port in ssh_ports:
+                    rich_rule = _build_firewalld_ssh_rich_rule(port)
                     preview.append(
-                        f'{cmd_prefix} --zone={zone_name} --add-rich-rule='
-                        f'\'rule priority="-32768" port port="{port}" protocol="tcp" accept\''
+                        f"{cmd_prefix} --zone={zone_name} --add-rich-rule='{rich_rule}'"
                     )
                 preview.append(
                     f"{cmd_prefix} --zone={zone_name} --add-port={wg_port}/udp"
                 )
 
-            preview.append(f"{cmd_prefix} --new-zone=<iface_zone>")
-            preview.append(f"{cmd_prefix} --zone=<iface_zone> --add-interface={iface}")
-            preview.append(f"{cmd_prefix} --new-policy=<fwd_policy>")
+            preview.append(f"{cmd_prefix} --new-zone={iface_zone}")
+            preview.append(f"{cmd_prefix} --zone={iface_zone} --add-interface={iface}")
+            preview.append(f"{cmd_prefix} --new-policy={fwd_policy}")
             preview.append(
-                f"{cmd_prefix} --policy=<fwd_policy> --add-ingress-zone=<iface_zone>"
+                f"{cmd_prefix} --policy={fwd_policy} --add-ingress-zone={iface_zone}"
             )
             preview.append(
-                f"{cmd_prefix} --policy=<fwd_policy> --add-egress-zone={egress_zone}"
+                f"{cmd_prefix} --policy={fwd_policy} --add-egress-zone={egress_zone}"
             )
-            preview.append(f"{cmd_prefix} --policy=<fwd_policy> --set-target=ACCEPT")
+            preview.append(f"{cmd_prefix} --policy={fwd_policy} --set-target=ACCEPT")
 
             if enabling_from_inactive:
                 preview.append("systemctl enable --now firewalld")
@@ -1388,14 +1904,23 @@ class FirewallManager:
                 "Refusing to modify firewall without at least one protected SSH port."
             )
 
-        if plan.target_backend == FirewallBackend.FIREWALLD:
-            raise ExecutionError(
-                "firewalld rule application and rollback are not implemented yet (scheduled for M16b)."
-            )
-
         os_family = _resolve_plan_os_family(plan, system)
         snap_root = ensure_secure_dir(snapshot_dir, mode=0o700)
         target_stderr = stderr if stderr is not None else sys.stderr
+
+        if plan.target_backend == FirewallBackend.FIREWALLD:
+            return FirewallManager._apply_firewalld(
+                system=system,
+                plan=plan,
+                snap_root=snap_root,
+                sorted_ssh=sorted_ssh,
+                wg_port=valid_wg_port,
+                iface=valid_iface,
+                ext_nic=valid_nic,
+                register_undo=register_undo,
+                stderr=target_stderr,
+                system_mode=system_mode,
+            )
 
         if plan.target_backend == FirewallBackend.UFW:
             return FirewallManager._apply_ufw(
@@ -2149,6 +2674,279 @@ class FirewallManager:
                     stderr,
                     "netfilter-persistent not found; iptables rules are active in memory only "
                     "and may not persist across reboot.",
+                )
+
+        return FirewallManager._execute_with_undo_policy(
+            undo_action=undo_action,
+            snap_root=snap_root,
+            mutate_fn=_mutate,
+            register_undo=register_undo,
+        )
+
+    @staticmethod
+    def _apply_firewalld(
+        *,
+        system: SystemAdapter,
+        plan: FirewallPlan,
+        snap_root: Path,
+        sorted_ssh: list[int],
+        wg_port: int,
+        iface: str,
+        ext_nic: str,
+        register_undo: Callable[[UndoAction], None] | None,
+        stderr: TextIO,
+        system_mode: bool,
+    ) -> UndoAction:
+        iface_zone, fwd_policy = _derive_firewalld_names(iface)
+        fwd_snapshot = _snapshot_firewalld_state(system.paths.firewalld_dir, snap_root)
+        egress_zone, input_zones = _resolve_firewalld_zones(
+            system,
+            enabling_from_inactive=plan.enabling_from_inactive,
+            ext_nic=ext_nic,
+            iface_zone=iface_zone,
+        )
+        enable_attempted = False
+
+        def _rollback() -> None:
+            errors: list[str] = []
+            if plan.enabling_from_inactive:
+                if enable_attempted:
+                    try:
+                        system.runner.run(
+                            ["systemctl", "disable", "--now", "firewalld"],
+                            check=True,
+                            env=_LC_ALL_C,
+                        )
+                    except (WgEnvironmentError, ExecutionError) as exc:
+                        errors.append(str(exc))
+
+                restored_existing_files, restore_errors = _restore_firewalld_state(
+                    system.paths.firewalld_dir,
+                    fwd_snapshot,
+                )
+                errors.extend(restore_errors)
+                if restored_existing_files:
+                    system.restore_selinux_context(
+                        restored_existing_files,
+                        recursive=False,
+                        system_mode=system_mode,
+                        stderr=stderr,
+                    )
+            else:
+                restored_existing_files, restore_errors = _restore_firewalld_state(
+                    system.paths.firewalld_dir,
+                    fwd_snapshot,
+                )
+                errors.extend(restore_errors)
+                if restored_existing_files:
+                    system.restore_selinux_context(
+                        restored_existing_files,
+                        recursive=False,
+                        system_mode=system_mode,
+                        stderr=stderr,
+                    )
+                try:
+                    system.runner.run(
+                        ["firewall-cmd", "--reload"],
+                        check=True,
+                        env=_LC_ALL_C,
+                    )
+                except (WgEnvironmentError, ExecutionError) as exc:
+                    errors.append(str(exc))
+
+            if errors:
+                raise ExecutionError(
+                    "Failed to roll back firewalld changes: " + "; ".join(errors),
+                    exit_code=ExitCode.ROLLBACK_FAILED,
+                )
+
+        undo_action = UndoAction(
+            name="firewall",
+            description=f"Restore firewalld rules and state for {iface}",
+            undo_fn=_rollback,
+            reversible=True,
+        )
+
+        def _mutate() -> None:
+            nonlocal enable_attempted
+            base_cmd = (
+                ["firewall-offline-cmd"]
+                if plan.enabling_from_inactive
+                else ["firewall-cmd", "--permanent"]
+            )
+
+            # Step M1: Top-priority SSH rich rules + WG UDP port on all target INPUT zones.
+            wg_port_spec = f"{wg_port}/udp"
+            for zone_name in input_zones:
+                for ssh_port in sorted_ssh:
+                    rich_rule = _build_firewalld_ssh_rich_rule(ssh_port)
+                    if not _query_firewalld_bool(
+                        system,
+                        base_cmd,
+                        [f"--zone={zone_name}", f"--query-rich-rule={rich_rule}"],
+                    ):
+                        system.runner.run(
+                            [
+                                *base_cmd,
+                                f"--zone={zone_name}",
+                                f"--add-rich-rule={rich_rule}",
+                            ],
+                            check=True,
+                            env=_LC_ALL_C,
+                        )
+
+                if not _query_firewalld_bool(
+                    system,
+                    base_cmd,
+                    [f"--zone={zone_name}", f"--query-port={wg_port_spec}"],
+                ):
+                    system.runner.run(
+                        [
+                            *base_cmd,
+                            f"--zone={zone_name}",
+                            f"--add-port={wg_port_spec}",
+                        ],
+                        check=True,
+                        env=_LC_ALL_C,
+                    )
+
+            # Step M2: Dedicated zone for WG interface (idempotent on init --force).
+            zones_res = system.runner.run(
+                [*base_cmd, "--get-zones"],
+                check=True,
+                env=_LC_ALL_C,
+            )
+            existing_zones = _parse_firewalld_name_list(zones_res.stdout)
+            zone_existed = iface_zone in existing_zones
+            if not zone_existed:
+                system.runner.run(
+                    [*base_cmd, f"--new-zone={iface_zone}"],
+                    check=True,
+                    env=_LC_ALL_C,
+                )
+
+            if not (
+                zone_existed
+                and _query_firewalld_bool(
+                    system,
+                    base_cmd,
+                    [f"--zone={iface_zone}", f"--query-interface={iface}"],
+                )
+            ):
+                bound_zone = _get_firewalld_zone_of_interface(system, base_cmd, iface)
+                if bound_zone == iface_zone:
+                    pass
+                elif bound_zone is not None:
+                    system.runner.run(
+                        [
+                            *base_cmd,
+                            f"--zone={iface_zone}",
+                            f"--change-interface={iface}",
+                        ],
+                        check=True,
+                        env=_LC_ALL_C,
+                    )
+                else:
+                    system.runner.run(
+                        [
+                            *base_cmd,
+                            f"--zone={iface_zone}",
+                            f"--add-interface={iface}",
+                        ],
+                        check=True,
+                        env=_LC_ALL_C,
+                    )
+
+            # Step M3: Dedicated forwarding policy (<iface_zone> -> <egress_zone>, target=ACCEPT).
+            policies_res = system.runner.run(
+                [*base_cmd, "--get-policies"],
+                check=True,
+                env=_LC_ALL_C,
+            )
+            existing_policies = _parse_firewalld_name_list(policies_res.stdout)
+            policy_existed = fwd_policy in existing_policies
+            if not policy_existed:
+                system.runner.run(
+                    [*base_cmd, f"--new-policy={fwd_policy}"],
+                    check=True,
+                    env=_LC_ALL_C,
+                )
+
+            if not (
+                policy_existed
+                and _query_firewalld_bool(
+                    system,
+                    base_cmd,
+                    [f"--policy={fwd_policy}", f"--query-ingress-zone={iface_zone}"],
+                )
+            ):
+                system.runner.run(
+                    [
+                        *base_cmd,
+                        f"--policy={fwd_policy}",
+                        f"--add-ingress-zone={iface_zone}",
+                    ],
+                    check=True,
+                    env=_LC_ALL_C,
+                )
+
+            if not (
+                policy_existed
+                and _query_firewalld_bool(
+                    system,
+                    base_cmd,
+                    [f"--policy={fwd_policy}", f"--query-egress-zone={egress_zone}"],
+                )
+            ):
+                system.runner.run(
+                    [
+                        *base_cmd,
+                        f"--policy={fwd_policy}",
+                        f"--add-egress-zone={egress_zone}",
+                    ],
+                    check=True,
+                    env=_LC_ALL_C,
+                )
+
+            need_set_target = True
+            if policy_existed:
+                info_res = system.runner.run(
+                    [*base_cmd, f"--info-policy={fwd_policy}"],
+                    check=False,
+                    env=_LC_ALL_C,
+                )
+                if info_res.returncode == 0:
+                    parsed_target = _parse_firewalld_policy_target(info_res.stdout)
+                    if parsed_target == "ACCEPT":
+                        need_set_target = False
+            if need_set_target:
+                system.runner.run(
+                    [*base_cmd, f"--policy={fwd_policy}", "--set-target=ACCEPT"],
+                    check=True,
+                    env=_LC_ALL_C,
+                )
+
+            # Step M4: Best-effort SELinux restorecon on /etc/firewalld before daemon start/reload.
+            system.restore_selinux_context(
+                system.paths.firewalld_dir,
+                recursive=True,
+                system_mode=system_mode,
+                stderr=stderr,
+            )
+
+            # Step M5: Activate or reload firewalld runtime state.
+            if plan.enabling_from_inactive:
+                enable_attempted = True
+                system.runner.run(
+                    ["systemctl", "enable", "--now", "firewalld"],
+                    check=True,
+                    env=_LC_ALL_C,
+                )
+            else:
+                system.runner.run(
+                    ["firewall-cmd", "--reload"],
+                    check=True,
+                    env=_LC_ALL_C,
                 )
 
         return FirewallManager._execute_with_undo_policy(

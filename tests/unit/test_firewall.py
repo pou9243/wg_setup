@@ -9,6 +9,7 @@ import io
 import json
 import os
 from pathlib import Path
+import shlex
 import stat
 import tempfile
 import unittest
@@ -17,6 +18,8 @@ from wg_setup.firewall import (
     FirewallManager,
     FirewallPlan,
     FirewallState,
+    _build_firewalld_ssh_rich_rule,
+    _derive_firewalld_names,
     build_nat_rules,
     detect_firewall_state,
     select_nat_tool,
@@ -2212,21 +2215,33 @@ class TestFirewalldDetectionNatAndPlanning(unittest.TestCase):
         self.assertEqual(ctx_env.exception.exit_code, ExitCode.ENV_ERROR)
         self.assertIn("firewalld", str(ctx_env.exception))
 
-        # M16a apply_with_rollback stub for FIREWALLD raises ExecutionError before creating snapshot_dir.
+        # Verified derived concrete zone/policy names in _build_commands_preview() (M16b).
+        iface_zone, fwd_policy = _derive_firewalld_names("wg0")
+        self.assertIn(f"firewall-offline-cmd --new-zone={iface_zone}", plan_rhel.commands_preview)
+        self.assertIn(f"firewall-offline-cmd --zone={iface_zone} --add-interface=wg0", plan_rhel.commands_preview)
+        self.assertIn(f"firewall-offline-cmd --new-policy={fwd_policy}", plan_rhel.commands_preview)
+        self.assertIn(
+            f"firewall-offline-cmd --policy={fwd_policy} --add-ingress-zone={iface_zone}",
+            plan_rhel.commands_preview,
+        )
+        self.assertIn(f"firewall-cmd --permanent --new-zone={iface_zone}", plan_active_fwd.commands_preview)
+        self.assertIn(f"firewall-cmd --permanent --new-policy={fwd_policy}", plan_active_fwd.commands_preview)
+        self.assertIn(
+            f"firewall-cmd --permanent --policy={fwd_policy} --add-egress-zone=public",
+            plan_active_fwd.commands_preview,
+        )
+
+        # Validation guards reject invalid arguments before creating snapshot_dir.
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
             system = _make_system(root, MockRunner(), os_id="rhel", os_version="9")
             snap_dir = root / "fwd_snap_unused"
-            with self.assertRaises(ExecutionError) as ctx_stub:
-                FirewallManager.apply_with_rollback(system, plan_rhel, snap_dir)
-            self.assertEqual(ctx_stub.exception.exit_code, ExitCode.RUNTIME_ERROR)
-            self.assertIn("M16b", str(ctx_stub.exception))
-            self.assertFalse(snap_dir.exists())
 
             with self.assertRaises(ValidationError):
                 FirewallManager.apply_with_rollback(
                     system, plan_rhel, snap_dir, system_mode="true"  # type: ignore[arg-type]
                 )
+            self.assertFalse(snap_dir.exists())
             bad_ssh_fwd_plan = FirewallPlan(
                 target_backend=FirewallBackend.FIREWALLD,
                 enabling_from_inactive=False,
@@ -2614,6 +2629,1081 @@ class TestRhelIptablesPersistence(unittest.TestCase):
                 [c.args for c in runner_fail.calls],
                 [("iptables-restore",), (str(sys_fail.paths.iptables_init), "save")],
             )
+
+
+class TestFirewalldApplyAndRollback(unittest.TestCase):
+    @staticmethod
+    def _is_mutating_firewalld_call(args: tuple[str, ...]) -> bool:
+        if args[0] == "systemctl":
+            return True
+        if args == ("firewall-cmd", "--reload"):
+            return True
+        if args[0] in ("firewall-cmd", "firewall-offline-cmd"):
+            return any(
+                tok.startswith(("--add-", "--new-", "--set-", "--change-"))
+                for tok in args[1:]
+            )
+        return False
+
+    @staticmethod
+    def _make_active_runner(
+        *,
+        default_zone: str = "public",
+        active_zones_stdout: str = "public (default)\n  interfaces: eth0\ndmz\n  interfaces: eth1\n",
+        runtime_nic_zone: str | None = "public",
+        perm_nic_zone: str | None = "public",
+        existing_zones: str = "public dmz trusted",
+        existing_policies: str = "allow-host-ipv6",
+        with_selinux: bool = True,
+        on_mutate: Callable[[tuple[str, ...]], CommandResult | None] | None = None,
+    ) -> MockRunner:
+        which_map: dict[str, str | None] = {"firewall-cmd": "/usr/bin/firewall-cmd"}
+        if with_selinux:
+            which_map["getenforce"] = "/usr/bin/getenforce"
+            which_map["restorecon"] = "/usr/sbin/restorecon"
+
+        def _default_query_no(args: tuple[str, ...], **_kwargs: object) -> CommandResult:
+            return CommandResult(args, 1, "no\n", "")
+
+        def _dispatch_mutate(args: tuple[str, ...], **_kwargs: object) -> CommandResult:
+            if on_mutate is not None:
+                res = on_mutate(args)
+                if res is not None:
+                    return res
+            return CommandResult(args, 0, "success\n", "")
+
+        responses: dict[tuple[str, ...], CommandResult | Exception | Callable[..., CommandResult]] = {
+            ("getenforce",): CommandResult(("getenforce",), 0, "Enforcing\n", ""),
+            ("firewall-cmd", "--get-default-zone"): CommandResult(
+                ("firewall-cmd", "--get-default-zone"), 0, f"{default_zone}\n", ""
+            ),
+            ("firewall-cmd", "--get-active-zones"): CommandResult(
+                ("firewall-cmd", "--get-active-zones"), 0, active_zones_stdout, ""
+            ),
+            ("firewall-cmd", "--permanent", "--get-zones"): CommandResult(
+                ("firewall-cmd", "--permanent", "--get-zones"), 0, f"{existing_zones}\n", ""
+            ),
+            ("firewall-cmd", "--permanent", "--get-policies"): CommandResult(
+                ("firewall-cmd", "--permanent", "--get-policies"), 0, f"{existing_policies}\n", ""
+            ),
+            ("firewall-cmd", "--reload"): _dispatch_mutate,
+        }
+        if runtime_nic_zone is not None:
+            responses[("firewall-cmd", "--get-zone-of-interface=eth0")] = CommandResult(
+                ("firewall-cmd", "--get-zone-of-interface=eth0"), 0, f"{runtime_nic_zone}\n", ""
+            )
+        else:
+            responses[("firewall-cmd", "--get-zone-of-interface=eth0")] = CommandResult(
+                ("firewall-cmd", "--get-zone-of-interface=eth0"), 2, "", "no zone\n"
+            )
+        if perm_nic_zone is not None:
+            responses[("firewall-cmd", "--permanent", "--get-zone-of-interface=eth0")] = CommandResult(
+                ("firewall-cmd", "--permanent", "--get-zone-of-interface=eth0"), 0, f"{perm_nic_zone}\n", ""
+            )
+        else:
+            responses[("firewall-cmd", "--permanent", "--get-zone-of-interface=eth0")] = CommandResult(
+                ("firewall-cmd", "--permanent", "--get-zone-of-interface=eth0"), 2, "", "no zone\n"
+            )
+        responses[("firewall-cmd", "--permanent", "--get-zone-of-interface=wg0")] = CommandResult(
+            ("firewall-cmd", "--permanent", "--get-zone-of-interface=wg0"), 2, "", "no zone\n"
+        )
+        runner = MockRunner(which_map=which_map, responses=responses)
+        # Ensure queries return 'no' unless overridden and mutating calls hit on_mutate.
+        orig_run = runner.run
+
+        def _custom_run(
+            args: Sequence[str],
+            *,
+            input_text: str | None = None,
+            check: bool = True,
+            env: Mapping[str, str] | None = None,
+            redact_input: bool = False,
+            stream_to_stderr: object | None = None,
+        ) -> CommandResult:
+            args_tuple = tuple(args)
+            if (
+                args_tuple not in runner._sticky
+                and not runner._queues.get(args_tuple)
+            ):
+                if any(tok.startswith("--query-") for tok in args_tuple):
+                    runner.set_response(args_tuple, _default_query_no)
+                elif any(tok.startswith("--get-zone-of-interface=") for tok in args_tuple):
+                    runner.set_response(
+                        args_tuple,
+                        CommandResult(args_tuple, 2, "", "no zone\n"),
+                    )
+                elif TestFirewalldApplyAndRollback._is_mutating_firewalld_call(args_tuple):
+                    runner.set_response(args_tuple, _dispatch_mutate)
+            return orig_run(
+                args,
+                input_text=input_text,
+                check=check,
+                env=env,
+                redact_input=redact_input,
+                stream_to_stderr=stream_to_stderr,
+            )
+
+        runner.run = _custom_run  # type: ignore[method-assign]
+        return runner
+
+    def test_firewalld_name_derivation_and_preview_apply_match(self) -> None:
+        # Standard short names vs boundary lengths and ./+ sanitization.
+        self.assertEqual(_derive_firewalld_names("wg0"), ("wg-setup-wg0", "wg-fwd-wg0"))
+        self.assertEqual(
+            _derive_firewalld_names("wg123456"),
+            ("wg-setup-wg123456", "wg-fwd-wg123456"),
+        )
+        zone_9, policy_9 = _derive_firewalld_names("wg1234567")
+        self.assertTrue(zone_9.startswith("wgz-"))
+        self.assertEqual(policy_9, "wg-fwd-wg1234567")
+        self.assertLessEqual(len(zone_9), 17)
+        self.assertLessEqual(len(policy_9), 17)
+
+        samples = [
+            "wg0",
+            "wg123456",
+            "wg1234567",
+            "wg.0",
+            "wg+0",
+            "wg-0",
+            "a.b+c",
+            "a.....",
+            "wg0123456789012",
+            "wg_long_name_01",
+            "wg_long_name_02",
+            "wgz-wg-0",
+        ]
+        derived_zones: dict[str, str] = {}
+        derived_policies: dict[str, str] = {}
+        for iface in samples:
+            zone_name, policy_name = _derive_firewalld_names(iface)
+            self.assertLessEqual(len(zone_name), 17)
+            self.assertLessEqual(len(policy_name), 17)
+            self.assertRegex(zone_name, r"^[a-zA-Z0-9_-]+$")
+            self.assertRegex(policy_name, r"^[a-zA-Z0-9_-]+$")
+            self.assertNotEqual(zone_name, policy_name)
+            derived_zones[iface] = zone_name
+            derived_policies[iface] = policy_name
+
+        # Distinct interfaces must not collide with each other or across zone/policy namespaces.
+        self.assertEqual(len(set(derived_zones.values())), len(samples))
+        self.assertEqual(len(set(derived_policies.values())), len(samples))
+        self.assertTrue(set(derived_zones.values()).isdisjoint(set(derived_policies.values())))
+
+        # Rich rule helper format.
+        self.assertEqual(
+            _build_firewalld_ssh_rich_rule(2222),
+            'rule priority="-32768" port port="2222" protocol="tcp" accept',
+        )
+
+        # Preview commands match mutating commands emitted by _apply_firewalld 100%.
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            iface = "wg.0"
+            state = FirewallState(
+                FirewallBackend.FIREWALLD,
+                has_ufw=False,
+                has_nft=True,
+                has_iptables=False,
+                has_ip6tables=False,
+                has_firewalld=True,
+                firewalld_active=True,
+                firewalld_default_zone="public",
+                firewalld_active_zones={"public": ["eth0"], "dmz": []},
+            )
+            plan = FirewallManager.plan_rules(
+                state, [2222, 22], 51820, iface, "eth0", os_family="rhel"
+            )
+            runner = self._make_active_runner(
+                default_zone="public",
+                active_zones_stdout="public (default)\n  interfaces: eth0\ndmz\n  sources: 10.0.0.0/8\n",
+                runtime_nic_zone="public",
+                with_selinux=False,
+            )
+            system = _make_system(root, runner, os_id="rhel", os_version="9")
+            FirewallManager.apply_with_rollback(system, plan, root / "snap")
+            mutating_calls = [
+                list(c.args) for c in runner.calls if self._is_mutating_firewalld_call(c.args)
+            ]
+            expected_from_preview = [shlex.split(line) for line in plan.commands_preview]
+            self.assertEqual(mutating_calls, expected_from_preview)
+
+    def test_active_firewalld_apply_snapshot_and_permission_preserving_rollback(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            fwd_dir = SystemPaths.under_root(root).firewalld_dir
+            zones_dir = fwd_dir / "zones"
+            services_dir = fwd_dir / "services"
+            zones_dir.mkdir(parents=True, exist_ok=True)
+            services_dir.mkdir(parents=True, exist_ok=True)
+            os.chmod(fwd_dir, 0o750)
+            os.chmod(zones_dir, 0o750)
+            os.chmod(services_dir, 0o750)
+
+            conf_bytes = b"# pre-existing firewalld.conf\nDefaultZone=public\n"
+            pub_xml_bytes = b"<!-- pre \xff raw-byte -->\n<zone><service name='ssh'/></zone>\n"
+            pub_old_bytes = b"<zone><service name='dhcpv6-client'/></zone>\n"
+            svc_bytes = b"<service><short>custom</short></service>\n"
+
+            (fwd_dir / "firewalld.conf").write_bytes(conf_bytes)
+            os.chmod(fwd_dir / "firewalld.conf", 0o644)
+            (zones_dir / "public.xml").write_bytes(pub_xml_bytes)
+            os.chmod(zones_dir / "public.xml", 0o644)
+            (zones_dir / "public.xml.old").write_bytes(pub_old_bytes)
+            os.chmod(zones_dir / "public.xml.old", 0o640)
+            (services_dir / "custom.xml").write_bytes(svc_bytes)
+            os.chmod(services_dir / "custom.xml", 0o644)
+
+            def _simulate_firewall_cmd_mutation(args: tuple[str, ...]) -> CommandResult:
+                if args == ("firewall-cmd", "--permanent", "--zone=public", "--add-port=51820/udp"):
+                    (zones_dir / "public.xml").write_bytes(b"<zone>mutated</zone>\n")
+                    os.chmod(zones_dir / "public.xml", 0o600)
+                    os.chmod(zones_dir, 0o700)
+                    os.chmod(fwd_dir, 0o700)
+                    (fwd_dir / "firewalld.conf").write_bytes(b"DefaultZone=mutated\n")
+                elif args == ("firewall-cmd", "--permanent", "--zone=trusted", "--add-port=51820/udp"):
+                    (zones_dir / "trusted.xml.old").write_bytes(b"<zone>old</zone>\n")
+                elif args == ("firewall-cmd", "--permanent", "--new-zone=wg-setup-wg0"):
+                    (zones_dir / "wg-setup-wg0.xml").write_bytes(b"<zone>wg0</zone>\n")
+                elif args == ("firewall-cmd", "--permanent", "--new-policy=wg-fwd-wg0"):
+                    policies_dir = fwd_dir / "policies"
+                    policies_dir.mkdir(mode=0o755, exist_ok=True)
+                    (policies_dir / "wg-fwd-wg0.xml").write_bytes(b"<policy>fwd</policy>\n")
+                    (policies_dir / "wg-fwd-wg0.xml.old").write_bytes(b"<policy>old</policy>\n")
+                return CommandResult(args, 0, "success\n", "")
+
+            runner = self._make_active_runner(
+                default_zone="public",
+                active_zones_stdout="public (default)\n  interfaces: eth0\ntrusted\n  sources: 10.0.0.0/8\n",
+                runtime_nic_zone="public",
+                existing_zones="public trusted",
+                with_selinux=True,
+                on_mutate=_simulate_firewall_cmd_mutation,
+            )
+            system = _make_system(root, runner, os_id="rocky", os_version="9.4")
+            plan = FirewallPlan(
+                target_backend=FirewallBackend.FIREWALLD,
+                enabling_from_inactive=False,
+                modify_firewall=True,
+                ssh_ports=[22, 2222],
+                wg_port=51820,
+                iface="wg0",
+                ext_nic="eth0",
+                ipv6_enabled=False,
+                os_family="rhel",
+            )
+            snap_dir = root / "snap_active"
+            err_buf = io.StringIO()
+            undo = FirewallManager.apply_with_rollback(
+                system, plan, snap_dir, stderr=err_buf
+            )
+            self.assertEqual(err_buf.getvalue(), "")
+            self.assertTrue(undo.reversible)
+
+            # Snapshot directory is 0700 and all manifest/blob files are 0600.
+            self.assertEqual(stat.S_IMODE(snap_dir.stat().st_mode), 0o700)
+            manifest_path = snap_dir / "firewalld_manifest.json"
+            self.assertTrue(manifest_path.is_file())
+            self.assertEqual(stat.S_IMODE(manifest_path.stat().st_mode), 0o600)
+            blobs = sorted(snap_dir.glob("fwd_*.bak"))
+            self.assertEqual(len(blobs), 3)
+            for blob in blobs:
+                self.assertEqual(stat.S_IMODE(blob.stat().st_mode), 0o600)
+
+            apply_cmds = [c.args for c in runner.calls]
+            self.assertFalse(any("firewall-offline-cmd" in cmd for cmd in apply_cmds))
+            for call in runner.calls:
+                self.assertEqual(call.env, {"LC_ALL": "C"})
+            restorecon_idx = apply_cmds.index(("restorecon", "-R", str(fwd_dir)))
+            reload_idx = apply_cmds.index(("firewall-cmd", "--reload"))
+            self.assertLess(restorecon_idx, reload_idx)
+            self.assertEqual(apply_cmds[-1], ("firewall-cmd", "--reload"))
+
+            # Rollback preserves pre-existing content + modes (0750/0644/0640), cleans new files,
+            # removes empty new policies/, leaves services/custom.xml untouched, runs restorecon
+            # ONLY on restored existing files, and runs firewall-cmd --reload LAST.
+            runner.calls.clear()
+            assert undo.undo_fn is not None
+            undo.undo_fn()
+            self.assertEqual(err_buf.getvalue(), "")
+
+            self.assertEqual((fwd_dir / "firewalld.conf").read_bytes(), conf_bytes)
+            self.assertEqual((zones_dir / "public.xml").read_bytes(), pub_xml_bytes)
+            self.assertEqual((zones_dir / "public.xml.old").read_bytes(), pub_old_bytes)
+            self.assertEqual((services_dir / "custom.xml").read_bytes(), svc_bytes)
+            self.assertEqual(stat.S_IMODE(fwd_dir.stat().st_mode), 0o750)
+            self.assertEqual(stat.S_IMODE(zones_dir.stat().st_mode), 0o750)
+            self.assertEqual(stat.S_IMODE((fwd_dir / "firewalld.conf").stat().st_mode), 0o644)
+            self.assertEqual(stat.S_IMODE((zones_dir / "public.xml").stat().st_mode), 0o644)
+            self.assertEqual(stat.S_IMODE((zones_dir / "public.xml.old").stat().st_mode), 0o640)
+            self.assertEqual(stat.S_IMODE((services_dir / "custom.xml").stat().st_mode), 0o644)
+
+            self.assertFalse((zones_dir / "wg-setup-wg0.xml").exists())
+            self.assertFalse((zones_dir / "trusted.xml.old").exists())
+            self.assertFalse((fwd_dir / "policies").exists())
+
+            rb_cmds = [c.args for c in runner.calls]
+            restorecon_calls = [cmd for cmd in rb_cmds if cmd[0] == "restorecon"]
+            self.assertEqual(len(restorecon_calls), 1)
+            restorecon_targets = set(restorecon_calls[0][1:])
+            self.assertNotIn("-R", restorecon_targets)
+            self.assertEqual(
+                restorecon_targets,
+                {
+                    str(fwd_dir / "firewalld.conf"),
+                    str(zones_dir / "public.xml"),
+                    str(zones_dir / "public.xml.old"),
+                },
+            )
+            self.assertEqual(rb_cmds[-1], ("firewall-cmd", "--reload"))
+
+            # Non-empty newly created policies/ and disappeared pre-existing dir preserve 0750 mode.
+            def _mutate_with_dir_loss(args: tuple[str, ...]) -> CommandResult:
+                if args == ("firewall-cmd", "--permanent", "--new-zone=wg-setup-wg0"):
+                    (zones_dir / "public.xml").unlink()
+                    (zones_dir / "public.xml.old").unlink()
+                    zones_dir.rmdir()
+                elif args == ("firewall-cmd", "--permanent", "--new-policy=wg-fwd-wg0"):
+                    pol = fwd_dir / "policies"
+                    pol.mkdir(mode=0o700, exist_ok=True)
+                    (pol / "keep.txt").write_text("unrelated\n", encoding="utf-8")
+                    (pol / "wg-fwd-wg0.xml").write_text("<policy/>\n", encoding="utf-8")
+                return CommandResult(args, 0, "success\n", "")
+
+            runner2 = self._make_active_runner(
+                default_zone="public",
+                active_zones_stdout="public (default)\n  interfaces: eth0\n",
+                with_selinux=False,
+                on_mutate=_mutate_with_dir_loss,
+            )
+            sys2 = _make_system(root, runner2, os_id="rocky", os_version="9.4")
+            undo2 = FirewallManager.apply_with_rollback(sys2, plan, root / "snap_dir_loss")
+            assert undo2.undo_fn is not None
+            undo2.undo_fn()
+            self.assertTrue(zones_dir.is_dir())
+            self.assertEqual(stat.S_IMODE(zones_dir.stat().st_mode), 0o750)
+            self.assertTrue((fwd_dir / "policies").is_dir())
+            self.assertEqual(stat.S_IMODE((fwd_dir / "policies").stat().st_mode), 0o750)
+            self.assertTrue((fwd_dir / "policies" / "keep.txt").is_file())
+            self.assertFalse((fwd_dir / "policies" / "wg-fwd-wg0.xml").exists())
+
+    def test_none_to_firewalld_offline_cmd_and_rollback_order(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            fwd_dir = SystemPaths.under_root(root).firewalld_dir
+            zones_dir = fwd_dir / "zones"
+            zones_dir.mkdir(parents=True, exist_ok=True)
+            os.chmod(fwd_dir, 0o750)
+            os.chmod(zones_dir, 0o750)
+            (zones_dir / "public.xml").write_text("<zone>orig</zone>\n", encoding="utf-8")
+            os.chmod(zones_dir / "public.xml", 0o644)
+
+            def _make_offline_runner(
+                *,
+                target_fwd_dir: Path = fwd_dir,
+                fail_cmd: tuple[str, ...] | None = None,
+            ) -> MockRunner:
+                target_zones_dir = target_fwd_dir / "zones"
+
+                def _handle(args: tuple[str, ...], **_kwargs: object) -> CommandResult:
+                    if fail_cmd is not None and args == fail_cmd:
+                        return CommandResult(args, 1, "", "simulated failure")
+                    if args == ("firewall-offline-cmd", "--new-zone=wg-setup-wg0"):
+                        target_zones_dir.mkdir(mode=0o750, parents=True, exist_ok=True)
+                        (target_zones_dir / "wg-setup-wg0.xml").write_text(
+                            "<zone>wg0</zone>\n", encoding="utf-8"
+                        )
+                    elif args == ("firewall-offline-cmd", "--new-policy=wg-fwd-wg0"):
+                        (target_fwd_dir / "policies").mkdir(mode=0o755, parents=True, exist_ok=True)
+                        (target_fwd_dir / "policies" / "wg-fwd-wg0.xml").write_text(
+                            "<policy/>\n", encoding="utf-8"
+                        )
+                    elif args == ("firewall-offline-cmd", "--zone=public", "--add-port=51820/udp"):
+                        if (target_zones_dir / "public.xml").exists():
+                            (target_zones_dir / "public.xml").write_text(
+                                "<zone>mutated</zone>\n", encoding="utf-8"
+                            )
+                    return CommandResult(args, 0, "", "")
+
+                runner = MockRunner(
+                    which_map={
+                        "firewall-cmd": "/usr/bin/firewall-cmd",
+                        "firewall-offline-cmd": "/usr/bin/firewall-offline-cmd",
+                        "getenforce": "/usr/bin/getenforce",
+                        "restorecon": "/usr/sbin/restorecon",
+                    },
+                    responses={
+                        ("getenforce",): CommandResult(("getenforce",), 0, "Enforcing\n", ""),
+                        ("firewall-offline-cmd", "--get-default-zone"): CommandResult(
+                            ("firewall-offline-cmd", "--get-default-zone"), 0, "public\n", ""
+                        ),
+                        ("firewall-offline-cmd", "--get-zone-of-interface=eth0"): CommandResult(
+                            ("firewall-offline-cmd", "--get-zone-of-interface=eth0"), 0, "public\n", ""
+                        ),
+                        ("firewall-offline-cmd", "--get-zones"): CommandResult(
+                            ("firewall-offline-cmd", "--get-zones"), 0, "public trusted\n", ""
+                        ),
+                        ("firewall-offline-cmd", "--get-policies"): CommandResult(
+                            ("firewall-offline-cmd", "--get-policies"), 0, "", ""
+                        ),
+                        ("firewall-offline-cmd", "--get-zone-of-interface=wg0"): CommandResult(
+                            ("firewall-offline-cmd", "--get-zone-of-interface=wg0"), 2, "", "no zone\n"
+                        ),
+                    },
+                )
+                orig_run = runner.run
+
+                def _custom_run(
+                    args: Sequence[str],
+                    *,
+                    input_text: str | None = None,
+                    check: bool = True,
+                    env: Mapping[str, str] | None = None,
+                    redact_input: bool = False,
+                    stream_to_stderr: object | None = None,
+                ) -> CommandResult:
+                    args_tuple = tuple(args)
+                    if args_tuple not in runner._sticky and not runner._queues.get(args_tuple):
+                        if any(tok.startswith("--query-") for tok in args_tuple):
+                            runner.set_response(
+                                args_tuple, CommandResult(args_tuple, 1, "no\n", "")
+                            )
+                        elif args_tuple[0] in ("firewall-offline-cmd", "systemctl"):
+                            runner.set_response(args_tuple, _handle)
+                    return orig_run(
+                        args,
+                        input_text=input_text,
+                        check=check,
+                        env=env,
+                        redact_input=redact_input,
+                        stream_to_stderr=stream_to_stderr,
+                    )
+
+                runner.run = _custom_run  # type: ignore[method-assign]
+                return runner
+
+            plan = FirewallPlan(
+                target_backend=FirewallBackend.FIREWALLD,
+                enabling_from_inactive=True,
+                modify_firewall=True,
+                ssh_ports=[22],
+                wg_port=51820,
+                iface="wg0",
+                ext_nic="eth0",
+                ipv6_enabled=False,
+                os_family="rhel",
+            )
+
+            # 1) Happy path + rollback ordering.
+            runner1 = _make_offline_runner()
+            sys1 = _make_system(root, runner1, os_id="fedora", os_version="40")
+            undo1 = FirewallManager.apply_with_rollback(sys1, plan, root / "snap_off1")
+            apply_cmds = [c.args for c in runner1.calls]
+            self.assertFalse(any("--permanent" in arg for cmd in apply_cmds for arg in cmd))
+            self.assertFalse(any(cmd[0] == "firewall-cmd" for cmd in apply_cmds))
+            self.assertEqual(apply_cmds[-1], ("systemctl", "enable", "--now", "firewalld"))
+            self.assertLess(
+                apply_cmds.index(("restorecon", "-R", str(fwd_dir))),
+                apply_cmds.index(("systemctl", "enable", "--now", "firewalld")),
+            )
+
+            runner1.calls.clear()
+            assert undo1.undo_fn is not None
+            undo1.undo_fn()
+            rb_cmds = [c.args for c in runner1.calls]
+            self.assertEqual(rb_cmds[0], ("systemctl", "disable", "--now", "firewalld"))
+            self.assertEqual(rb_cmds[-1], ("restorecon", str(zones_dir / "public.xml")))
+            self.assertFalse(any(cmd[0] == "firewall-cmd" for cmd in rb_cmds))
+            self.assertEqual((zones_dir / "public.xml").read_text(encoding="utf-8"), "<zone>orig</zone>\n")
+            self.assertEqual(stat.S_IMODE(fwd_dir.stat().st_mode), 0o750)
+            self.assertFalse((zones_dir / "wg-setup-wg0.xml").exists())
+            self.assertFalse((fwd_dir / "policies").exists())
+
+            # 1b) Initially absent firewalld_dir: rollback removes empty dirs and skips restorecon.
+            abs_root = root / "absent_fwd"
+            abs_fwd_dir = SystemPaths.under_root(abs_root).firewalld_dir
+            runner_abs = _make_offline_runner(target_fwd_dir=abs_fwd_dir)
+            sys_abs = _make_system(abs_root, runner_abs, os_id="fedora", os_version="40")
+            undo_abs = FirewallManager.apply_with_rollback(sys_abs, plan, abs_root / "snap_abs")
+            runner_abs.calls.clear()
+            assert undo_abs.undo_fn is not None
+            undo_abs.undo_fn()
+            self.assertFalse(abs_fwd_dir.exists())
+            self.assertEqual(
+                [c.args for c in runner_abs.calls],
+                [("systemctl", "disable", "--now", "firewalld")],
+            )
+
+            # 2) Mid-apply failure BEFORE systemctl enable skips systemctl disable.
+            runner2 = _make_offline_runner(
+                fail_cmd=("firewall-offline-cmd", "--new-policy=wg-fwd-wg0")
+            )
+            sys2 = _make_system(root, runner2, os_id="fedora", os_version="40")
+            with self.assertRaises(ExecutionError):
+                FirewallManager.apply_with_rollback(
+                    sys2, plan, root / "snap_off2", register_undo=None
+                )
+            self.assertFalse(
+                any(c.args == ("systemctl", "disable", "--now", "firewalld") for c in runner2.calls)
+            )
+            self.assertEqual((zones_dir / "public.xml").read_text(encoding="utf-8"), "<zone>orig</zone>\n")
+            self.assertFalse((zones_dir / "wg-setup-wg0.xml").exists())
+
+            # 3) Failure ON systemctl enable --now firewalld MUST invoke disable FIRST.
+            runner3 = _make_offline_runner(
+                fail_cmd=("systemctl", "enable", "--now", "firewalld")
+            )
+            sys3 = _make_system(root, runner3, os_id="fedora", os_version="40")
+            with self.assertRaises(ExecutionError):
+                FirewallManager.apply_with_rollback(
+                    sys3, plan, root / "snap_off3", register_undo=None
+                )
+            cmds3 = [c.args for c in runner3.calls]
+            enable_idx = cmds3.index(("systemctl", "enable", "--now", "firewalld"))
+            disable_idx = cmds3.index(("systemctl", "disable", "--now", "firewalld"))
+            post_enable_restorecon = cmds3.index(
+                ("restorecon", str(zones_dir / "public.xml")), enable_idx
+            )
+            self.assertLess(enable_idx, disable_idx)
+            self.assertLess(disable_idx, post_enable_restorecon)
+
+    def test_firewalld_egress_zone_fallback_input_union_and_errors(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            # 1) Active: runtime unbound -> permanent egress='dmz', union={dmz, public, trusted},
+            #    excluding wg-setup-wg0 since not in active_zones and != egress.
+            runner_perm = self._make_active_runner(
+                default_zone="public",
+                active_zones_stdout="public (default)\n  interfaces: eth1\ntrusted\n  sources: 10.0.0.0/8\n",
+                runtime_nic_zone=None,
+                perm_nic_zone="dmz",
+                with_selinux=False,
+            )
+            sys1 = _make_system(root / "perm_fb", runner_perm, os_id="rhel", os_version="9")
+            plan_act = FirewallPlan(
+                target_backend=FirewallBackend.FIREWALLD,
+                enabling_from_inactive=False,
+                modify_firewall=True,
+                ssh_ports=[22],
+                wg_port=51820,
+                iface="wg0",
+                ext_nic="eth0",
+                ipv6_enabled=False,
+            )
+            FirewallManager.apply_with_rollback(sys1, plan_act, root / "snap1")
+            cmds1 = [c.args for c in runner_perm.calls]
+            self.assertIn(
+                ("firewall-cmd", "--permanent", "--policy=wg-fwd-wg0", "--add-egress-zone=dmz"),
+                cmds1,
+            )
+            port_zones1 = [
+                arg.split("=", 1)[1]
+                for cmd in cmds1
+                if "--add-port=51820/udp" in cmd
+                for arg in cmd
+                if arg.startswith("--zone=")
+            ]
+            self.assertEqual(port_zones1, ["dmz", "public", "trusted"])
+
+            # 2) Active: both runtime and permanent unbound -> falls back to default_zone='FedoraServer'.
+            runner_def = self._make_active_runner(
+                default_zone="FedoraServer",
+                active_zones_stdout="FedoraServer (default)\n  interfaces: lo\n",
+                runtime_nic_zone=None,
+                perm_nic_zone=None,
+                with_selinux=False,
+            )
+            sys2 = _make_system(root / "def_fb", runner_def, os_id="fedora", os_version="40")
+            FirewallManager.apply_with_rollback(sys2, plan_act, root / "snap2")
+            self.assertIn(
+                (
+                    "firewall-cmd",
+                    "--permanent",
+                    "--policy=wg-fwd-wg0",
+                    "--add-egress-zone=FedoraServer",
+                ),
+                [c.args for c in runner_def.calls],
+            )
+
+            # 3) Active: wg-setup-wg0 IS already in active_zones -> kept in input_zones.
+            runner_inc = self._make_active_runner(
+                default_zone="public",
+                active_zones_stdout="public (default)\n  interfaces: eth0\nwg-setup-wg0\n  interfaces: wg0\n",
+                runtime_nic_zone="public",
+                with_selinux=False,
+            )
+            sys3 = _make_system(root / "inc_wg", runner_inc, os_id="rhel", os_version="9")
+            FirewallManager.apply_with_rollback(sys3, plan_act, root / "snap3")
+            port_zones3 = [
+                arg.split("=", 1)[1]
+                for c in runner_inc.calls
+                if "--add-port=51820/udp" in c.args
+                for arg in c.args
+                if arg.startswith("--zone=")
+            ]
+            self.assertEqual(port_zones3, ["public", "wg-setup-wg0"])
+
+            # 4) Active: runtime + perm + default all fail -> ExecutionError BEFORE mutations.
+            runner_err1 = self._make_active_runner(
+                runtime_nic_zone=None,
+                perm_nic_zone=None,
+                with_selinux=False,
+            )
+            runner_err1.set_response(
+                ("firewall-cmd", "--get-default-zone"),
+                CommandResult(("firewall-cmd", "--get-default-zone"), 1, "", "dbus error"),
+            )
+            sys_err1 = _make_system(root / "err1", runner_err1, os_id="rhel", os_version="9")
+            with self.assertRaises(ExecutionError):
+                FirewallManager.apply_with_rollback(sys_err1, plan_act, root / "snap_err1")
+            self.assertFalse(
+                any(self._is_mutating_firewalld_call(c.args) for c in runner_err1.calls)
+            )
+
+            # 5) Active: --get-active-zones rc != 0 -> ExecutionError BEFORE mutations.
+            runner_err2 = self._make_active_runner(with_selinux=False)
+            runner_err2.set_response(
+                ("firewall-cmd", "--get-active-zones"),
+                CommandResult(("firewall-cmd", "--get-active-zones"), 1, "", "failed"),
+            )
+            sys_err2 = _make_system(root / "err2", runner_err2, os_id="rhel", os_version="9")
+            with self.assertRaises(ExecutionError):
+                FirewallManager.apply_with_rollback(sys_err2, plan_act, root / "snap_err2")
+            self.assertFalse(
+                any(self._is_mutating_firewalld_call(c.args) for c in runner_err2.calls)
+            )
+
+            # 6) Offline: egress='external' != default='public' -> union=['external', 'public'];
+            #    fallback to default='public' when unbound; error when both fail.
+            plan_off = FirewallPlan(
+                target_backend=FirewallBackend.FIREWALLD,
+                enabling_from_inactive=True,
+                modify_firewall=True,
+                ssh_ports=[22],
+                wg_port=51820,
+                iface="wg0",
+                ext_nic="eth0",
+                ipv6_enabled=False,
+            )
+            runner_off1 = MockRunner(
+                responses={
+                    ("firewall-offline-cmd", "--get-default-zone"): CommandResult((), 0, "public\n", ""),
+                    ("firewall-offline-cmd", "--get-zone-of-interface=eth0"): CommandResult(
+                        (), 0, "external\n", ""
+                    ),
+                    ("firewall-offline-cmd", "--get-zones"): CommandResult((), 0, "external public\n", ""),
+                    ("firewall-offline-cmd", "--get-policies"): CommandResult((), 0, "", ""),
+                    ("firewall-offline-cmd", "--get-zone-of-interface=wg0"): CommandResult(
+                        (), 2, "", "no zone\n"
+                    ),
+                }
+            )
+            sys_off1 = _make_system(root / "off1", runner_off1, os_id="rhel", os_version="9")
+            FirewallManager.apply_with_rollback(sys_off1, plan_off, root / "snap_off1")
+            off_cmds1 = [c.args for c in runner_off1.calls]
+            self.assertIn(
+                ("firewall-offline-cmd", "--policy=wg-fwd-wg0", "--add-egress-zone=external"),
+                off_cmds1,
+            )
+            off_port_zones = [
+                arg.split("=", 1)[1]
+                for cmd in off_cmds1
+                if "--add-port=51820/udp" in cmd
+                for arg in cmd
+                if arg.startswith("--zone=")
+            ]
+            self.assertEqual(off_port_zones, ["external", "public"])
+
+            runner_off_fb = MockRunner(
+                responses={
+                    ("firewall-offline-cmd", "--get-default-zone"): CommandResult((), 0, "public\n", ""),
+                    ("firewall-offline-cmd", "--get-zone-of-interface=eth0"): CommandResult(
+                        (), 0, "no zone\n", ""
+                    ),
+                    ("firewall-offline-cmd", "--get-zones"): CommandResult((), 0, "public\n", ""),
+                    ("firewall-offline-cmd", "--get-policies"): CommandResult((), 0, "", ""),
+                    ("firewall-offline-cmd", "--get-zone-of-interface=wg0"): CommandResult(
+                        (), 2, "", "no zone\n"
+                    ),
+                }
+            )
+            sys_off_fb = _make_system(root / "off_fb", runner_off_fb, os_id="rhel", os_version="9")
+            FirewallManager.apply_with_rollback(sys_off_fb, plan_off, root / "snap_off_fb")
+            self.assertIn(
+                ("firewall-offline-cmd", "--policy=wg-fwd-wg0", "--add-egress-zone=public"),
+                [c.args for c in runner_off_fb.calls],
+            )
+
+            runner_off_err = MockRunner(
+                responses={
+                    ("firewall-offline-cmd", "--get-default-zone"): CommandResult((), 1, "", "err"),
+                    ("firewall-offline-cmd", "--get-zone-of-interface=eth0"): CommandResult(
+                        (), 2, "", "no zone"
+                    ),
+                }
+            )
+            sys_off_err = _make_system(root / "off_err", runner_off_err, os_id="rhel", os_version="9")
+            with self.assertRaises(ExecutionError):
+                FirewallManager.apply_with_rollback(sys_off_err, plan_off, root / "snap_off_err")
+            self.assertFalse(
+                any(self._is_mutating_firewalld_call(c.args) for c in runner_off_err.calls)
+            )
+
+    def test_firewalld_init_force_idempotency_and_change_interface(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            rich_rule = _build_firewalld_ssh_rich_rule(22)
+            plan = FirewallPlan(
+                target_backend=FirewallBackend.FIREWALLD,
+                enabling_from_inactive=False,
+                modify_firewall=True,
+                ssh_ports=[22],
+                wg_port=51820,
+                iface="wg0",
+                ext_nic="eth0",
+                ipv6_enabled=False,
+            )
+
+            # 1) Full idempotency: everything pre-exists -> skips all add/new/set commands except reload.
+            runner1 = self._make_active_runner(
+                default_zone="public",
+                active_zones_stdout="public (default)\n  interfaces: eth0\nwg-setup-wg0\n  interfaces: wg0\n",
+                existing_zones="public wg-setup-wg0",
+                existing_policies="wg-fwd-wg0",
+                with_selinux=False,
+            )
+            for zone_name in ("public", "wg-setup-wg0"):
+                runner1.set_response(
+                    (
+                        "firewall-cmd",
+                        "--permanent",
+                        f"--zone={zone_name}",
+                        f"--query-rich-rule={rich_rule}",
+                    ),
+                    CommandResult((), 0, "yes\n", ""),
+                )
+                runner1.set_response(
+                    ("firewall-cmd", "--permanent", f"--zone={zone_name}", "--query-port=51820/udp"),
+                    CommandResult((), 0, "yes\n", ""),
+                )
+            runner1.set_response(
+                ("firewall-cmd", "--permanent", "--zone=wg-setup-wg0", "--query-interface=wg0"),
+                CommandResult((), 0, "yes\n", ""),
+            )
+            runner1.set_response(
+                ("firewall-cmd", "--permanent", "--policy=wg-fwd-wg0", "--query-ingress-zone=wg-setup-wg0"),
+                CommandResult((), 0, "yes\n", ""),
+            )
+            runner1.set_response(
+                ("firewall-cmd", "--permanent", "--policy=wg-fwd-wg0", "--query-egress-zone=public"),
+                CommandResult((), 0, "yes\n", ""),
+            )
+            runner1.set_response(
+                ("firewall-cmd", "--permanent", "--info-policy=wg-fwd-wg0"),
+                CommandResult((), 0, "wg-fwd-wg0\n  target: ACCEPT\n", ""),
+            )
+
+            sys1 = _make_system(root / "idem", runner1, os_id="rhel", os_version="9")
+            FirewallManager.apply_with_rollback(sys1, plan, root / "snap1")
+            mutating1 = [c.args for c in runner1.calls if self._is_mutating_firewalld_call(c.args)]
+            self.assertEqual(mutating1, [("firewall-cmd", "--reload")])
+
+            # 2) wg0 previously bound to 'public' + stale policy target CONTINUE -> uses --change-interface
+            #    and updates target to ACCEPT.
+            runner2 = self._make_active_runner(
+                default_zone="public",
+                active_zones_stdout="public (default)\n  interfaces: eth0 wg0\n",
+                existing_zones="public wg-setup-wg0",
+                existing_policies="wg-fwd-wg0",
+                with_selinux=False,
+            )
+            runner2.set_response(
+                ("firewall-cmd", "--permanent", "--zone=wg-setup-wg0", "--query-interface=wg0"),
+                CommandResult((), 1, "no\n", ""),
+            )
+            runner2.set_response(
+                ("firewall-cmd", "--permanent", "--get-zone-of-interface=wg0"),
+                CommandResult((), 0, "public\n", ""),
+            )
+            runner2.set_response(
+                ("firewall-cmd", "--permanent", "--policy=wg-fwd-wg0", "--query-ingress-zone=wg-setup-wg0"),
+                CommandResult((), 0, "yes\n", ""),
+            )
+            runner2.set_response(
+                ("firewall-cmd", "--permanent", "--policy=wg-fwd-wg0", "--query-egress-zone=public"),
+                CommandResult((), 0, "yes\n", ""),
+            )
+            runner2.set_response(
+                ("firewall-cmd", "--permanent", "--info-policy=wg-fwd-wg0"),
+                CommandResult((), 0, "wg-fwd-wg0\n  Target: continue\n", ""),
+            )
+            sys2 = _make_system(root / "rebind", runner2, os_id="rhel", os_version="9")
+            FirewallManager.apply_with_rollback(sys2, plan, root / "snap2")
+            cmds2 = [c.args for c in runner2.calls]
+            self.assertIn(
+                ("firewall-cmd", "--permanent", "--zone=wg-setup-wg0", "--change-interface=wg0"),
+                cmds2,
+            )
+            self.assertNotIn(
+                ("firewall-cmd", "--permanent", "--zone=wg-setup-wg0", "--add-interface=wg0"),
+                cmds2,
+            )
+            self.assertIn(
+                ("firewall-cmd", "--permanent", "--policy=wg-fwd-wg0", "--set-target=ACCEPT"),
+                cmds2,
+            )
+
+    def test_firewalld_register_undo_timing_auto_rollback_and_exit_6(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            fwd_dir = SystemPaths.under_root(root).firewalld_dir
+            zones_dir = fwd_dir / "zones"
+            zones_dir.mkdir(parents=True, exist_ok=True)
+            os.chmod(fwd_dir, 0o750)
+            os.chmod(zones_dir, 0o750)
+            (zones_dir / "public.xml").write_text("<zone>orig</zone>\n", encoding="utf-8")
+
+            plan_act = FirewallPlan(
+                target_backend=FirewallBackend.FIREWALLD,
+                enabling_from_inactive=False,
+                modify_firewall=True,
+                ssh_ports=[22],
+                wg_port=51820,
+                iface="wg0",
+                ext_nic="eth0",
+                ipv6_enabled=False,
+            )
+
+            # 1) register_undo fires AFTER zone resolution probes and BEFORE first mutation.
+            runner1 = self._make_active_runner(with_selinux=False)
+            sys1 = _make_system(root, runner1, os_id="rhel", os_version="9")
+            calls_at_register: list[tuple[str, ...]] = []
+            registered: list[UndoAction] = []
+
+            def _register(action: UndoAction) -> None:
+                calls_at_register.extend(c.args for c in runner1.calls)
+                registered.append(action)
+
+            FirewallManager.apply_with_rollback(
+                sys1, plan_act, root / "snap1", register_undo=_register
+            )
+            self.assertEqual(len(registered), 1)
+            self.assertTrue(len(calls_at_register) >= 3)
+            self.assertFalse(
+                any(self._is_mutating_firewalld_call(cmd) for cmd in calls_at_register)
+            )
+            self.assertTrue(
+                any(
+                    self._is_mutating_firewalld_call(c.args)
+                    for c in runner1.calls[len(calls_at_register):]
+                )
+            )
+
+            # 2) register_undo=None auto-rolls back on mid-apply failure.
+            def _fail_new_policy(args: tuple[str, ...]) -> CommandResult:
+                if args == ("firewall-cmd", "--permanent", "--new-zone=wg-setup-wg0"):
+                    (zones_dir / "wg-setup-wg0.xml").write_text("<zone>wg0</zone>\n", encoding="utf-8")
+                elif args == ("firewall-cmd", "--permanent", "--new-policy=wg-fwd-wg0"):
+                    return CommandResult(args, 1, "", "policy error")
+                return CommandResult(args, 0, "success\n", "")
+
+            runner2 = self._make_active_runner(with_selinux=False, on_mutate=_fail_new_policy)
+            sys2 = _make_system(root, runner2, os_id="rhel", os_version="9")
+            with self.assertRaises(ExecutionError) as ctx_auto:
+                FirewallManager.apply_with_rollback(
+                    sys2, plan_act, root / "snap2", register_undo=None
+                )
+            self.assertEqual(ctx_auto.exception.exit_code, ExitCode.RUNTIME_ERROR)
+            self.assertFalse((zones_dir / "wg-setup-wg0.xml").exists())
+            self.assertIn(("firewall-cmd", "--reload"), [c.args for c in runner2.calls])
+
+            # 3) Active rollback reload failure -> ExitCode.ROLLBACK_FAILED (6) while XML still restored.
+            runner3 = self._make_active_runner(with_selinux=False)
+            sys3 = _make_system(root, runner3, os_id="rhel", os_version="9")
+            undo3 = FirewallManager.apply_with_rollback(sys3, plan_act, root / "snap3")
+            (zones_dir / "public.xml").write_text("<zone>dirty</zone>\n", encoding="utf-8")
+            runner3.set_response(
+                ("firewall-cmd", "--reload"),
+                CommandResult(("firewall-cmd", "--reload"), 1, "", "reload failed"),
+            )
+            with self.assertRaises(ExecutionError) as ctx_rb_act:
+                assert undo3.undo_fn is not None
+                undo3.undo_fn()
+            self.assertEqual(ctx_rb_act.exception.exit_code, ExitCode.ROLLBACK_FAILED)
+            self.assertEqual((zones_dir / "public.xml").read_text(encoding="utf-8"), "<zone>orig</zone>\n")
+
+            # 4) Offline rollback systemctl disable failure -> still restores XML and raises ExitCode.ROLLBACK_FAILED (6).
+            plan_off = FirewallPlan(
+                target_backend=FirewallBackend.FIREWALLD,
+                enabling_from_inactive=True,
+                modify_firewall=True,
+                ssh_ports=[22],
+                wg_port=51820,
+                iface="wg0",
+                ext_nic="eth0",
+                ipv6_enabled=False,
+            )
+            runner4 = MockRunner(
+                responses={
+                    ("firewall-offline-cmd", "--get-default-zone"): CommandResult((), 0, "public\n", ""),
+                    ("firewall-offline-cmd", "--get-zone-of-interface=eth0"): CommandResult((), 0, "public\n", ""),
+                    ("firewall-offline-cmd", "--get-zones"): CommandResult((), 0, "public\n", ""),
+                    ("firewall-offline-cmd", "--get-policies"): CommandResult((), 0, "", ""),
+                    ("firewall-offline-cmd", "--get-zone-of-interface=wg0"): CommandResult((), 2, "", "no zone"),
+                }
+            )
+            sys4 = _make_system(root, runner4, os_id="rhel", os_version="9")
+            undo4 = FirewallManager.apply_with_rollback(sys4, plan_off, root / "snap4")
+            (zones_dir / "public.xml").write_text("<zone>dirty_off</zone>\n", encoding="utf-8")
+            runner4.set_response(
+                ("systemctl", "disable", "--now", "firewalld"),
+                CommandResult(("systemctl", "disable", "--now", "firewalld"), 1, "", "disable failed"),
+            )
+            with self.assertRaises(ExecutionError) as ctx_rb_off:
+                assert undo4.undo_fn is not None
+                undo4.undo_fn()
+            self.assertEqual(ctx_rb_off.exception.exit_code, ExitCode.ROLLBACK_FAILED)
+            self.assertEqual((zones_dir / "public.xml").read_text(encoding="utf-8"), "<zone>orig</zone>\n")
+
+            # 5) Self-rollback double failure preserves snapshot path with ExitCode.ROLLBACK_FAILED (6).
+            runner5 = self._make_active_runner(with_selinux=False)
+            runner5.queue_responses(
+                ("firewall-cmd", "--reload"),
+                [
+                    CommandResult(("firewall-cmd", "--reload"), 1, "", "apply reload failed"),
+                    CommandResult(("firewall-cmd", "--reload"), 1, "", "rb reload failed"),
+                ],
+            )
+            sys5 = _make_system(root, runner5, os_id="rhel", os_version="9")
+            snap5 = root / "snap5"
+            with self.assertRaises(ExecutionError) as ctx_dbl:
+                FirewallManager.apply_with_rollback(sys5, plan_act, snap5, register_undo=None)
+            self.assertEqual(ctx_dbl.exception.exit_code, ExitCode.ROLLBACK_FAILED)
+            self.assertIn(str(snap5), str(ctx_dbl.exception))
+
+    def test_firewalld_symlinks_blocked_and_selinux_guards(self) -> None:
+        plan_act = FirewallPlan(
+            target_backend=FirewallBackend.FIREWALLD,
+            enabling_from_inactive=False,
+            modify_firewall=True,
+            ssh_ports=[22],
+            wg_port=51820,
+            iface="wg0",
+            ext_nic="eth0",
+            ipv6_enabled=False,
+        )
+
+        # 1) Pre-apply symlink / FIFO checks run BEFORE any firewalld command executes.
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            real_target = root / "real_target"
+            real_target.mkdir()
+            real_file = root / "real.xml"
+            real_file.write_text("<zone/>\n", encoding="utf-8")
+
+            cases = ("dir_root", "dir_zones", "dir_policies", "file_xml", "file_conf", "fifo_xml")
+            for case in cases:
+                case_root = root / case
+                runner = self._make_active_runner(with_selinux=False)
+                system = _make_system(case_root, runner, os_id="rhel", os_version="9")
+                fwd_dir = system.paths.firewalld_dir
+                fwd_dir.parent.mkdir(parents=True, exist_ok=True)
+                if case == "dir_root":
+                    os.symlink(real_target, fwd_dir)
+                elif case == "dir_zones":
+                    fwd_dir.mkdir(parents=True, exist_ok=True)
+                    os.symlink(real_target, fwd_dir / "zones")
+                elif case == "dir_policies":
+                    fwd_dir.mkdir(parents=True, exist_ok=True)
+                    os.symlink(real_target, fwd_dir / "policies")
+                elif case == "file_xml":
+                    (fwd_dir / "zones").mkdir(parents=True, exist_ok=True)
+                    os.symlink(real_file, fwd_dir / "zones" / "public.xml")
+                elif case == "file_conf":
+                    fwd_dir.mkdir(parents=True, exist_ok=True)
+                    os.symlink(real_file, fwd_dir / "firewalld.conf")
+                elif case == "fifo_xml":
+                    (fwd_dir / "zones").mkdir(parents=True, exist_ok=True)
+                    os.mkfifo(fwd_dir / "zones" / "bad.xml")
+
+                with self.assertRaises(ExecutionError, msg=f"case={case}"):
+                    FirewallManager.apply_with_rollback(system, plan_act, case_root / "snap")
+                self.assertEqual(runner.calls, [], msg=f"case={case} ran commands unexpectedly")
+
+            # 2) Rollback refuses symlink placed at target or new XML file -> ExitCode.ROLLBACK_FAILED (6).
+            for rb_case in ("existing_target_symlink", "new_xml_symlink"):
+                rb_root = root / rb_case
+                runner = self._make_active_runner(with_selinux=False)
+                sys_rb = _make_system(rb_root, runner, os_id="rhel", os_version="9")
+                zones_dir = sys_rb.paths.firewalld_dir / "zones"
+                zones_dir.mkdir(parents=True, exist_ok=True)
+                pub_xml = zones_dir / "public.xml"
+                pub_xml.write_text("<zone>orig</zone>\n", encoding="utf-8")
+
+                undo = FirewallManager.apply_with_rollback(sys_rb, plan_act, rb_root / "snap")
+                if rb_case == "existing_target_symlink":
+                    pub_xml.unlink()
+                    os.symlink(real_file, pub_xml)
+                else:
+                    os.symlink(real_file, zones_dir / "evil.xml")
+
+                with self.assertRaises(ExecutionError) as ctx_rb_sym:
+                    assert undo.undo_fn is not None
+                    undo.undo_fn()
+                self.assertEqual(ctx_rb_sym.exception.exit_code, ExitCode.ROLLBACK_FAILED)
+                self.assertEqual(real_file.read_text(encoding="utf-8"), "<zone/>\n")
+
+            # 3) SELinux guards: system_mode=False & DryRunCommandRunner skip restorecon;
+            #    restorecon failure logs [WARN] without aborting apply or rollback.
+            nomode_root = root / "nomode"
+            runner_nm = self._make_active_runner(with_selinux=True)
+            sys_nm = _make_system(nomode_root, runner_nm, os_id="rhel", os_version="9")
+            (sys_nm.paths.firewalld_dir / "zones").mkdir(parents=True, exist_ok=True)
+            (sys_nm.paths.firewalld_dir / "zones" / "public.xml").write_text("<zone/>\n", encoding="utf-8")
+            undo_nm = FirewallManager.apply_with_rollback(
+                sys_nm, plan_act, nomode_root / "snap", system_mode=False
+            )
+            assert undo_nm.undo_fn is not None
+            undo_nm.undo_fn()
+            self.assertFalse(any(c.args[0] == "restorecon" for c in runner_nm.calls))
+
+            dry_root = root / "dry"
+            dry_delegate = self._make_active_runner(with_selinux=True)
+            dry_runner = DryRunCommandRunner(read_delegate=dry_delegate)
+            sys_dry = _make_system(dry_root, dry_runner, os_id="rhel", os_version="9")  # type: ignore[arg-type]
+            (sys_dry.paths.firewalld_dir / "zones").mkdir(parents=True, exist_ok=True)
+            (sys_dry.paths.firewalld_dir / "zones" / "public.xml").write_text("<zone/>\n", encoding="utf-8")
+            undo_dry = FirewallManager.apply_with_rollback(
+                sys_dry, plan_act, dry_root / "snap", system_mode=True
+            )
+            assert undo_dry.undo_fn is not None
+            undo_dry.undo_fn()
+            self.assertFalse(any("restorecon" in cmd for cmd in dry_runner.recorded_commands))
+            self.assertFalse(any(c.args[0] == "restorecon" for c in dry_delegate.calls))
+
+            warn_root = root / "warn"
+            runner_warn = self._make_active_runner(with_selinux=True)
+            sys_warn = _make_system(warn_root, runner_warn, os_id="rhel", os_version="9")
+            (sys_warn.paths.firewalld_dir / "zones").mkdir(parents=True, exist_ok=True)
+            pub_warn = sys_warn.paths.firewalld_dir / "zones" / "public.xml"
+            pub_warn.write_text("<zone/>\n", encoding="utf-8")
+            runner_warn.set_response(
+                ("restorecon", "-R", str(sys_warn.paths.firewalld_dir)),
+                CommandResult(("restorecon",), 1, "", "selinux apply err"),
+            )
+            runner_warn.set_response(
+                ("restorecon", str(pub_warn)),
+                ExecutionError("selinux rb crashed"),
+            )
+            err_warn = io.StringIO()
+            undo_warn = FirewallManager.apply_with_rollback(
+                sys_warn, plan_act, warn_root / "snap", stderr=err_warn
+            )
+            assert undo_warn.undo_fn is not None
+            undo_warn.undo_fn()
+            warn_lines = [line for line in err_warn.getvalue().splitlines() if line.startswith("[WARN]")]
+            self.assertEqual(len(warn_lines), 2)
+            self.assertTrue(err_warn.getvalue().isascii())
 
 
 if __name__ == "__main__":
