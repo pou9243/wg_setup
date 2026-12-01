@@ -10,10 +10,20 @@ import io
 import os
 from pathlib import Path
 import stat
+import sys
 import tempfile
 import unittest
 from unittest import mock
 
+_REPO_ROOT = Path(__file__).resolve().parents[2]
+if str(_REPO_ROOT) not in sys.path:
+    sys.path.insert(0, str(_REPO_ROOT))
+
+from tests.conftest import (  # noqa: E402
+    make_standard_runner,
+    make_system_adapter,
+    write_sample_server,
+)
 from wg_setup.config import load_server_config_file, save_client_config_file, save_server_config_file
 from wg_setup.crypto import ensure_secure_dir, read_secure_file
 from wg_setup.models import (
@@ -2172,6 +2182,340 @@ class TestM12PromptsAuditRegressions(unittest.TestCase):
             with self.assertRaises(ValidationError) as m_qr_err:
                 run_interactive_menu(ctx_m, io=io_m_nontty_qr)
             self.assertEqual(m_qr_err.exception.exit_code, ExitCode.USAGE_ERROR)
+
+
+class TestM17RhelPromptsAndFirewalld(unittest.TestCase):
+    def test_m17_dnf_prompts_firewalld_banner_and_output_only_suppression(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+
+            # 1) All 5 dnf prompt sites on Rocky 9 (stderr-only, pure 7-bit ASCII, dnf install).
+            # Site 1: run_interactive_init missing wireguard-tools -> dnf prompt & install
+            runner_init_r = make_standard_runner(
+                wg_installed=False,
+                has_firewalld=True,
+                firewalld_active=True,
+                selinux_mode="Enforcing",
+            )
+            sys_init_r = make_system_adapter(
+                root / "init-rocky", runner_init_r, is_root=True, os_id="rocky", os_version="9.4"
+            )
+            out_init_r, err_init_r = io.StringIO(), io.StringIO()
+            ctx_init_r = ExecutionContext.create(system=sys_init_r, stdout=out_init_r, stderr=err_init_r)
+            # y (install dnf) + endpoint/port/subnet/ipv6/tunnel/dns/preset + confirm y + skip first peer n
+            res_init_r = run_interactive_init(
+                ctx_init_r,
+                io=PromptIO(
+                    stdin=io.StringIO("y\n\n\n\nn\n1\n\nY\ny\nn\n"),
+                    stdout=out_init_r,
+                    stderr=err_init_r,
+                    stdin_is_tty=True,
+                    stdout_is_tty=True,
+                ),
+            )
+            self.assertIsNotNone(res_init_r)
+            assert res_init_r is not None
+            self.assertTrue(res_init_r.verified)
+            self.assertEqual(out_init_r.getvalue(), "")
+            self.assertIn(
+                "Required package 'wireguard-tools' (wg, wg-quick) is missing. Install via dnf? [Y/n]: ",
+                err_init_r.getvalue(),
+            )
+            self.assertIn("[INFO] Active firewall detected: firewalld.", err_init_r.getvalue())
+            self.assertNotIn("apt-get", err_init_r.getvalue())
+            _assert_pure_ascii_7bit(self, err_init_r.getvalue())
+            self.assertIn(
+                ("dnf", "install", "-y", "-q", "wireguard-tools"),
+                [c.args for c in runner_init_r.calls],
+            )
+
+            # Site 2: _resolve_missing_qrencode_for_saved_qr (via run_interactive_peer_add [1] Save+QR)
+            runner_saved_qr = make_standard_runner(wg_installed=True, qrencode_installed=False)
+            sys_saved_qr = make_system_adapter(
+                root / "saved-qr-rocky", runner_saved_qr, is_root=True, os_id="rocky", os_version="9.4"
+            )
+            out_sq, err_sq = io.StringIO(), io.StringIO()
+            ctx_sq = ExecutionContext.create(system=sys_saved_qr, stdout=out_sq, stderr=err_sq)
+            write_sample_server(ctx_sq, with_peer=False)
+            res_sq = run_interactive_peer_add(
+                ctx_sq,
+                io=PromptIO(
+                    stdin=io.StringIO("alice\nY\n1\n1\ny\n"),
+                    stdout=out_sq,
+                    stderr=err_sq,
+                    stdin_is_tty=True,
+                    stdout_is_tty=True,
+                ),
+            )
+            self.assertIsNotNone(res_sq)
+            self.assertIn("[1] Install qrencode via dnf", err_sq.getvalue())
+            self.assertNotIn("apt-get", err_sq.getvalue())
+            self.assertNotIn("Install qrencode", out_sq.getvalue())
+            _assert_pure_ascii_7bit(self, err_sq.getvalue())
+            self.assertIn(
+                ("dnf", "install", "-y", "-q", "qrencode"),
+                [c.args for c in runner_saved_qr.calls],
+            )
+
+            # Site 3: _resolve_missing_qrencode_for_onetime (via run_interactive_peer_add [3]->[a])
+            runner_ot_qr = make_standard_runner(wg_installed=True, qrencode_installed=False)
+            sys_ot_qr = make_system_adapter(
+                root / "ot-qr-rocky", runner_ot_qr, is_root=True, os_id="fedora", os_version="41"
+            )
+            out_oq, err_oq = io.StringIO(), io.StringIO()
+            ctx_oq = ExecutionContext.create(system=sys_ot_qr, stdout=out_oq, stderr=err_oq)
+            write_sample_server(ctx_oq, with_peer=False)
+            res_oq = run_interactive_peer_add(
+                ctx_oq,
+                io=PromptIO(
+                    stdin=io.StringIO("bob\nY\n3\na\n1\ny\n"),
+                    stdout=out_oq,
+                    stderr=err_oq,
+                    stdin_is_tty=True,
+                    stdout_is_tty=True,
+                ),
+            )
+            self.assertIsNotNone(res_oq)
+            self.assertIn("[1] Install qrencode via dnf", err_oq.getvalue())
+            self.assertNotIn("apt-get", err_oq.getvalue())
+            self.assertIn("### QR-ASCII ###", out_oq.getvalue())
+            _assert_pure_ascii_7bit(self, err_oq.getvalue())
+
+            # Site 4: run_interactive_peer_add missing wg -> dnf prompt & install
+            runner_pa_wg = make_standard_runner(wg_installed=False, qrencode_installed=True)
+            sys_pa_wg = make_system_adapter(
+                root / "pa-wg-rocky", runner_pa_wg, is_root=True, os_id="rocky", os_version="9.4"
+            )
+            out_pw, err_pw = io.StringIO(), io.StringIO()
+            ctx_pw = ExecutionContext.create(system=sys_pa_wg, stdout=out_pw, stderr=err_pw)
+            write_sample_server(ctx_pw, with_peer=False)
+            res_pw = run_interactive_peer_add(
+                ctx_pw,
+                io=PromptIO(
+                    stdin=io.StringIO("y\ncarol\nY\n2\ny\n"),
+                    stdout=out_pw,
+                    stderr=err_pw,
+                    stdin_is_tty=True,
+                    stdout_is_tty=True,
+                ),
+            )
+            self.assertIsNotNone(res_pw)
+            self.assertEqual(out_pw.getvalue(), "")
+            self.assertIn(
+                "Required package 'wireguard-tools' (wg) is missing. Install via dnf? [Y/n]: ",
+                err_pw.getvalue(),
+            )
+            self.assertNotIn("apt-get", err_pw.getvalue())
+            self.assertIn(
+                ("dnf", "install", "-y", "-q", "wireguard-tools"),
+                [c.args for c in runner_pa_wg.calls],
+            )
+
+            # Site 5: run_interactive_peer_qr missing qrencode -> dnf prompt & install
+            runner_pqr = make_standard_runner(wg_installed=True, qrencode_installed=False)
+            sys_pqr = make_system_adapter(
+                root / "pqr-rocky", runner_pqr, is_root=True, os_id="almalinux", os_version="9"
+            )
+            out_pq, err_pq = io.StringIO(), io.StringIO()
+            ctx_pq = ExecutionContext.create(system=sys_pqr, stdout=out_pq, stderr=err_pq)
+            write_sample_server(ctx_pq, with_peer=True, peer_name="alice")
+            res_pq = run_interactive_peer_qr(
+                ctx_pq,
+                name="alice",
+                qr_format=QrFormat.ASCII,
+                io=PromptIO(
+                    stdin=io.StringIO("y\n"),
+                    stdout=out_pq,
+                    stderr=err_pq,
+                    stdin_is_tty=True,
+                    stdout_is_tty=True,
+                ),
+            )
+            self.assertIsNotNone(res_pq)
+            self.assertIn(
+                "Required package 'qrencode' is missing. Install via dnf? [Y/n]: ",
+                err_pq.getvalue(),
+            )
+            self.assertNotIn("apt-get", err_pq.getvalue())
+            self.assertIn("### QR-ASCII ###", out_pq.getvalue())
+            self.assertIn(
+                ("dnf", "install", "-y", "-q", "qrencode"),
+                [c.args for c in runner_pqr.calls],
+            )
+
+            # 2) Debian/Ubuntu preserves exact apt-get prompt wording across prompt sites.
+            runner_deb_wg = make_standard_runner(wg_installed=False, qrencode_installed=True)
+            sys_deb_wg = make_system_adapter(
+                root / "deb-wg", runner_deb_wg, is_root=True, os_id="debian", os_version="12"
+            )
+            out_dw, err_dw = io.StringIO(), io.StringIO()
+            ctx_dw = ExecutionContext.create(system=sys_deb_wg, stdout=out_dw, stderr=err_dw)
+            write_sample_server(ctx_dw, with_peer=False)
+            with self.assertRaises(WgEnvironmentError):
+                run_interactive_peer_add(
+                    ctx_dw,
+                    io=PromptIO(
+                        stdin=io.StringIO("n\n"),
+                        stdout=out_dw,
+                        stderr=err_dw,
+                        stdin_is_tty=True,
+                        stdout_is_tty=True,
+                    ),
+                )
+            self.assertIn(
+                "Required package 'wireguard-tools' (wg) is missing. Install via apt-get? [Y/n]: ",
+                err_dw.getvalue(),
+            )
+            self.assertNotIn("dnf", err_dw.getvalue())
+
+            runner_deb_qr = make_standard_runner(wg_installed=True, qrencode_installed=False)
+            sys_deb_qr = make_system_adapter(
+                root / "deb-qr", runner_deb_qr, is_root=True, os_id="ubuntu", os_version="24.04"
+            )
+            out_dp, err_dp = io.StringIO(), io.StringIO()
+            ctx_dp = ExecutionContext.create(system=sys_deb_qr, stdout=out_dp, stderr=err_dp)
+            write_sample_server(ctx_dp, with_peer=False)
+            with self.assertRaises(ConflictError):
+                run_interactive_peer_add(
+                    ctx_dp,
+                    io=PromptIO(
+                        stdin=io.StringIO("dave\nY\n1\n3\n"),
+                        stdout=out_dp,
+                        stderr=err_dp,
+                        stdin_is_tty=True,
+                        stdout_is_tty=True,
+                    ),
+                )
+            self.assertIn("[1] Install qrencode via apt-get", err_dp.getvalue())
+            self.assertNotIn("dnf", err_dp.getvalue())
+
+            # 3) --output-only and non-system --config-dir suppress dnf/apt-get prompts & execution.
+            runner_sup = make_standard_runner(wg_installed=False, qrencode_installed=False)
+            sys_sup = make_system_adapter(
+                root / "sup-rocky", runner_sup, is_root=False, os_id="rocky", os_version="9.4"
+            )
+            for label, ctx_sup in (
+                (
+                    "output-only",
+                    ExecutionContext.create(
+                        output_only=True, system=sys_sup, stdout=io.StringIO(), stderr=io.StringIO()
+                    ),
+                ),
+                (
+                    "non-system",
+                    ExecutionContext.create(
+                        config_dir=root / "ns-sup",
+                        system=sys_sup,
+                        stdout=io.StringIO(),
+                        stderr=io.StringIO(),
+                    ),
+                ),
+            ):
+                with self.assertRaises(WgEnvironmentError):
+                    run_interactive_init(
+                        ctx_sup,
+                        io=PromptIO(
+                            stdin=io.StringIO(""),
+                            stdout=ctx_sup.stdout,
+                            stderr=ctx_sup.stderr,
+                            stdin_is_tty=True,
+                            stdout_is_tty=True,
+                        ),
+                    )
+                self.assertNotIn("dnf", ctx_sup.stderr.getvalue(), label)
+                self.assertNotIn("apt-get", ctx_sup.stderr.getvalue(), label)
+
+                write_sample_server(ctx_sup, with_peer=True, peer_name="alice")
+                with self.assertRaises(WgEnvironmentError):
+                    run_interactive_peer_qr(
+                        ctx_sup,
+                        name="alice",
+                        io=PromptIO(
+                            stdin=io.StringIO(""),
+                            stdout=ctx_sup.stdout,
+                            stderr=ctx_sup.stderr,
+                            stdin_is_tty=True,
+                            stdout_is_tty=True,
+                        ),
+                    )
+                self.assertNotIn("dnf", ctx_sup.stderr.getvalue(), label)
+
+            # Non-system --config-dir saved-QR and one-time QR exclude [1] Install qrencode via dnf.
+            runner_sup_qr = make_standard_runner(wg_installed=True, qrencode_installed=False)
+            sys_sup_qr = make_system_adapter(
+                root / "sup-qr-rocky", runner_sup_qr, is_root=False, os_id="rocky", os_version="9.4"
+            )
+            ctx_ns_qr = ExecutionContext.create(
+                config_dir=root / "ns-qr",
+                system=sys_sup_qr,
+                stdout=io.StringIO(),
+                stderr=io.StringIO(),
+            )
+            write_sample_server(ctx_ns_qr, with_peer=False)
+            run_interactive_peer_add(
+                ctx_ns_qr,
+                io=PromptIO(
+                    stdin=io.StringIO("erin\nY\n1\n1\ny\n"),
+                    stdout=ctx_ns_qr.stdout,
+                    stderr=ctx_ns_qr.stderr,
+                    stdin_is_tty=True,
+                    stdout_is_tty=True,
+                ),
+            )
+            self.assertNotIn("dnf", ctx_ns_qr.stderr.getvalue())
+            self.assertFalse(
+                any(c.args and c.args[0] in ("dnf", "apt-get") for c in runner_sup_qr.calls)
+            )
+
+            # 4) Status banner shows Firewall: firewalld, and interactive NONE -> FIREWALLD flow works.
+            banner = format_status_banner(
+                StatusSummary(
+                    os_id="rocky",
+                    os_version="9.4",
+                    os_supported=True,
+                    interface_name="wg0",
+                    config_dir=Path("/etc/wireguard"),
+                    config_exists=False,
+                    firewall_backend=FirewallBackend.FIREWALLD,
+                    ssh_ports=[22],
+                )
+            )
+            self.assertIn("Firewall  : firewalld", banner)
+            self.assertEqual(len(banner.splitlines()), 4)
+            _assert_pure_ascii_7bit(self, banner)
+
+            runner_off = make_standard_runner(
+                has_firewalld=True,
+                firewalld_active=False,
+                has_ufw=False,
+                has_nft=False,
+                has_iptables=True,
+                ssh_ports=(22,),
+            )
+            sys_off = make_system_adapter(
+                root / "init-off-fwd", runner_off, is_root=True, os_id="rocky", os_version="9.4", ssh_ports=(22,)
+            )
+            out_off, err_off = io.StringIO(), io.StringIO()
+            ctx_off = ExecutionContext.create(system=sys_off, stdout=out_off, stderr=err_off)
+            res_off = run_interactive_init(
+                ctx_off,
+                io=PromptIO(
+                    stdin=io.StringIO("\n\n\nn\n1\n\nY\n2\ny\nn\n"),
+                    stdout=out_off,
+                    stderr=err_off,
+                    stdin_is_tty=True,
+                    stdout_is_tty=True,
+                ),
+            )
+            self.assertIsNotNone(res_off)
+            assert res_off is not None
+            self.assertTrue(res_off.firewall_applied)
+            self.assertIn("Firewall setup:", err_off.getvalue())
+            self.assertIn("Register SSH+WG rules and enable firewall", err_off.getvalue())
+            self.assertTrue(
+                any(c.args and c.args[0] == "firewall-offline-cmd" for c in runner_off.calls)
+            )
+            self.assertIn(("systemctl", "enable", "--now", "firewalld"), [c.args for c in runner_off.calls])
 
 
 if __name__ == "__main__":

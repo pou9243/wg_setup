@@ -90,6 +90,7 @@ from .service import (
     run_peer_show,
     write_plan_summary,
 )
+from .system import get_os_family
 
 _T = TypeVar("_T")
 
@@ -275,6 +276,12 @@ def _validate_bool_flag(value: object, field_name: str) -> bool:
     if not isinstance(value, bool):
         raise ValidationError(f"Invalid {field_name}: expected boolean.")
     return value
+
+
+def _package_manager_name(ctx: ExecutionContext, *, os_id: str | None = None) -> str:
+    """Return host package manager name ('dnf' or 'apt-get') for dependency prompts."""
+    resolved_id = os_id if os_id is not None else ctx.system.detect_os()[0]
+    return "dnf" if get_os_family(resolved_id) == "rhel" else "apt-get"
 
 
 def format_status_banner(
@@ -994,9 +1001,10 @@ def run_interactive_init(
                     "Package installation is disabled in --output-only / non-system --config-dir mode."
                 )
         elif missing_wg and not auto_install_deps:
+            pkg_mgr = _package_manager_name(ctx)
             install_ok = confirm_yes_no(
                 io_obj,
-                "Required package 'wireguard-tools' (wg, wg-quick) is missing. Install via apt-get? [Y/n]: ",
+                f"Required package 'wireguard-tools' (wg, wg-quick) is missing. Install via {pkg_mgr}? [Y/n]: ",
                 default=True,
             )
             if install_ok:
@@ -1357,11 +1365,12 @@ def _resolve_missing_qrencode_for_saved_qr(
     if ctx.is_system_mode:
         if auto_install_deps:
             return (True, True, True)
+        pkg_mgr = _package_manager_name(ctx)
         choice = select_menu_option(
             io,
             "Choose how to handle missing 'qrencode':",
             [
-                ("1", "Install qrencode via apt-get"),
+                ("1", f"Install qrencode via {pkg_mgr}"),
                 ("2", "Switch to file-only save (0600)"),
                 ("3", "Abort"),
             ],
@@ -1400,11 +1409,12 @@ def _resolve_missing_qrencode_for_onetime(
     """Handle missing qrencode for one-time QR delivery without storing keys on server."""
     io.write_err("[WARN] Command 'qrencode' is not installed.")
     if ctx.is_system_mode:
+        pkg_mgr = _package_manager_name(ctx)
         alt = select_menu_option(
             io,
             "Choose how to handle missing 'qrencode':",
             [
-                ("1", "Install qrencode via apt-get"),
+                ("1", f"Install qrencode via {pkg_mgr}"),
                 ("2", "Switch to one-time file (--output <path>, 0600)"),
                 ("3", "Switch to one-time plaintext to stdout"),
                 ("4", "Abort"),
@@ -1712,9 +1722,10 @@ def run_interactive_peer_add(
         else:
             ctx.system.require_root()
             if not wg_installed and not auto_install_deps:
+                pkg_mgr = _package_manager_name(ctx)
                 install_wg = confirm_yes_no(
                     io_obj,
-                    "Required package 'wireguard-tools' (wg) is missing. Install via apt-get? [Y/n]: ",
+                    f"Required package 'wireguard-tools' (wg) is missing. Install via {pkg_mgr}? [Y/n]: ",
                     default=True,
                 )
                 if install_wg:
@@ -1918,7 +1929,7 @@ def run_interactive_peer_qr(
     io: PromptIO | None = None,
     from_menu: bool = False,
 ) -> PeerQrResult | None:
-    """Run interactive peer QR printing with system-only apt-get prompt and non-TTY stdout guard."""
+    """Run interactive peer QR printing with system-only apt-get/dnf prompt and non-TTY stdout guard."""
     _ensure_interactive_context(ctx)
     io_obj = _resolve_io(ctx, io)
     ctx.emit_implicit_output_only_notice()
@@ -1967,9 +1978,10 @@ def run_interactive_peer_qr(
             confirm_non_tty_qr_output(io_obj, non_interactive=ctx.non_interactive)
         ctx.system.require_root()
         if not auto_install_deps:
+            pkg_mgr = _package_manager_name(ctx)
             install_ok = confirm_yes_no(
                 io_obj,
-                "Required package 'qrencode' is missing. Install via apt-get? [Y/n]: ",
+                f"Required package 'qrencode' is missing. Install via {pkg_mgr}? [Y/n]: ",
                 default=True,
             )
             if install_ok:

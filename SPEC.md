@@ -7,18 +7,18 @@
 ## 2. Current Milestone (`v0.2.0` — RHEL/Fedora Family Support) [Locked Until Milestone Completion: Agents MUST NOT Modify Milestone Goals]
 > **Scope Lock Policy:** Agents MUST NOT modify, weaken, or remove the goals or completion criteria of any active or planned milestone below prior to milestone completion without explicit user approval. Agents may only update task checkboxes upon verified completion.
 
-- **Current Release Baseline:** `v0.1.0` (`M1`–`M13` completed; 232 tests / 441 subtests passing); `M14`–`M16b` completed (252 tests passing).
-- **Active Milestone:** `M17` (Ready for implementation).
+- **Current Release Baseline:** `v0.1.0` (`M1`–`M13` completed; 232 tests / 441 subtests passing); `M14`–`M17` completed (262 tests passing).
+- **Active Milestone:** `M18` (Ready for cross-OS audit & `v0.2.0` release finalization).
 
-### M17: Service Pipeline, Interactive Prompts, CLI Help & Cross-OS E2E Tests *(Active — Goals Locked)*
-- [ ] Update `service.py` (`_resolve_init_firewall_and_nat` `has_firewalld` checks/messages, `build_init_plan` `FirewallState` propagation of `has_firewalld`/`firewalld_active`, dry-run supported-OS requirement text, OS-aware Plan package commands for `init`/`peer add`, SELinux `restorecon` wiring), `prompts.py` (all 5 `apt-get`/`dnf` dependency prompts), and `cli.py` (3 `--auto-install-deps` `--help` strings) while preserving existing Ubuntu/Debian behavior and 7-bit ASCII/stream-separation invariants.
-- [ ] Update `tests/unit/test_service.py`, `tests/unit/test_prompts.py`, `tests/unit/test_cli.py`, and `tests/integration/` (replacing the legacy `fedora 40` unsupported-OS assertion and expanding mutating-command guards with `dnf`/`firewall-cmd`/`firewall-offline-cmd`/`restorecon` in `test_modes_and_security_e2e.py`, plus adding RHEL/Rocky/Fedora + `firewalld`/`dnf`/SELinux E2E suites) with 100% pass rate and host non-modification.
-
-### M18: Cross-OS Audit, Documentation & `v0.2.0` Release Finalization *(Planned — Goals Locked)*
+### M18: Cross-OS Audit, Documentation & `v0.2.0` Release Finalization *(Active — Goals Locked)*
 - [ ] Conduct an independent `auditor` pass across all modified and cross-OS scopes (host safety, `0700`/`0600` permissions, SSH lockout prevention, `firewalld`/`nftables`/`iptables` rollback ordering, SELinux isolation, and `SPEC.md` compliance) and resolve all `P0`/`P1`/`P2` findings.
 - [ ] Update `README.md` (supported OS matrix, EL9 Python 3.11/3.12 & EPEL/CRB prerequisites, `dnf`, `firewalld`, SELinux notes), bump package version to `0.2.0` in `pyproject.toml`, `src/wg_setup/__init__.py`, and `tests/unit/test_models.py`, verify isolated wheel install + entrypoint smoke checks, and confirm 100% test pass rate with host unmodified.
 
 ## 3. Completed Milestones
+
+### M17: Service Pipeline, Interactive Prompts, CLI Help & Cross-OS E2E Tests *(Completed)*
+- [x] Updated `service.py` (`_resolve_init_firewall_and_nat` `has_firewalld` checks/messages, `preflight_init`/`build_init_plan` `has_firewalld`/`firewalld_active`/`os_family`/`paths` propagation, v0.2.0 dry-run supported-OS requirement text, OS-aware `apt-get`/`dnf` Plan package commands for `init`/`peer add`, and system-mode-only existing-path SELinux `restorecon` wiring across `execute_init`/`execute_peer_add`/`execute_peer_remove`), `prompts.py` (all 5 `apt-get`/`dnf` dependency prompts), and `cli.py` (all 3 `--auto-install-deps` `--help` strings) while preserving Ubuntu/Debian behavior and 7-bit ASCII/stream-separation invariants.
+- [x] Updated `tests/conftest.py`, `tests/unit/test_service.py`, `tests/unit/test_prompts.py`, `tests/unit/test_cli.py`, `tests/integration/test_modes_and_security_e2e.py` (expanded mutating-command guards with `dnf`/`firewall-cmd`/`firewall-offline-cmd`/`restorecon` and `fedora rawhide` dry-run boundary), and added `tests/integration/test_rhel_fedora_e2e.py` (Rocky 9 / RHEL 9 / RHEL 10 / Fedora 41 + `firewalld`/`sshd.socket`/`dnf`/conservative EPEL/SELinux/rollback E2E suites), achieving 100% pass rate (262/262 tests, host unmodified) with independent `reviewer` PASS.
 
 ### M16b: `firewalld` Hybrid Apply & Snapshot Rollback Engine *(Completed)*
 - [x] Implemented active `FIREWALLD` application in `firewall.py`: deterministic `<=17`-char zone/policy name derivation (`_derive_firewalld_names`, shared with `_build_commands_preview`), egress zone resolution (`--get-zone-of-interface` -> `--permanent --get-zone-of-interface` -> `--get-default-zone`), `/etc/firewalld/` XML snapshot & pre-checks (`--query-*`/`--get-zones`/`--get-policies`/`--info-policy`), top-priority SSH rich rules (`priority="-32768"`) + WG UDP across active + default + egress zones, dedicated `<iface>` zone & ACCEPT forwarding policy (`--change-interface` conflict avoidance on `init --force`) via `--permanent`, best-effort `restorecon`, and `firewall-cmd --reload` last.

@@ -11,11 +11,21 @@ import os
 from pathlib import Path
 import signal
 import stat
+import sys
 import tempfile
 import threading
 import unittest
 from unittest import mock
 
+_REPO_ROOT = Path(__file__).resolve().parents[2]
+if str(_REPO_ROOT) not in sys.path:
+    sys.path.insert(0, str(_REPO_ROOT))
+
+from tests.conftest import (  # noqa: E402
+    make_standard_runner,
+    make_system_adapter,
+    write_sample_server,
+)
 import wg_setup
 from wg_setup.config import (
     load_server_config_file,
@@ -35,8 +45,10 @@ from wg_setup.models import (
     FirewallBackend,
     NOT_STORED_SECRET_VALUE,
     PeerConfig,
+    PreflightResult,
     QrFormat,
     REDACTED_VALUE,
+    SSHDetectionResult,
     ServerConfig,
     ServerMetadata,
     TunnelMode,
@@ -59,6 +71,7 @@ from wg_setup.service import (
     WgRollbackFailedError,
     WgRollbackSucceededError,
     _redact_inline_and_tracked,
+    _restore_wireguard_selinux_context,
     _run_transaction,
     build_init_plan,
     build_peer_add_plan,
@@ -1787,7 +1800,7 @@ class TestM12AuditRegressions(unittest.TestCase):
                 pre_dry,
             )
             self.assertIn(
-                "firewall backend (ufw, nftables, or iptables)",
+                "firewall backend (ufw, firewalld, nftables, or iptables)",
                 plan_dry.execution_plan.dry_run_requirements,
             )
             self.assertIn(
@@ -2635,6 +2648,490 @@ class TestM12AuditRegressions(unittest.TestCase):
             self.assertIn("Ignored unsafe non-regular client config entry/entries", list_err.getvalue())
             self.assertIn("bob.conf", list_err.getvalue())
             self.assertIn("dir.conf", list_err.getvalue())
+
+
+class TestM17ServiceRhelFirewalldAndSelinux(unittest.TestCase):
+    def test_m17_firewalld_preflight_plan_and_os_family_propagation(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+
+            # 1) output_only preflight explicitly sets has_firewalld=False even if host has firewalld.
+            runner_oo = make_standard_runner(has_firewalld=True, firewalld_active=True)
+            sys_oo = make_system_adapter(
+                root / "oo", runner_oo, is_root=False, os_id="rocky", os_version="9.4"
+            )
+            ctx_oo = ExecutionContext.create(
+                config_dir=root / "oo-out",
+                system=sys_oo,
+                stdout=io.StringIO(),
+                stderr=io.StringIO(),
+            )
+            pre_oo = preflight_init(ctx_oo, InitOptions(endpoint="203.0.113.10"))
+            self.assertFalse(pre_oo.has_firewalld)
+
+            # 2) Rocky 9 inactive firewalld + ufw/nft/iptables available -> enable_firewall prioritizes FIREWALLD.
+            runner_rocky = make_standard_runner(
+                has_firewalld=True,
+                firewalld_active=False,
+                has_ufw=True,
+                has_nft=True,
+                has_iptables=True,
+            )
+            sys_rocky = make_system_adapter(
+                root / "rocky", runner_rocky, is_root=True, os_id="rocky", os_version="9.4"
+            )
+            ctx_rocky = ExecutionContext.create(
+                system=sys_rocky,
+                stdout=io.StringIO(),
+                stderr=io.StringIO(),
+                non_interactive=True,
+            )
+            opts_fw = InitOptions(endpoint="203.0.113.10", enable_firewall=True)
+            pre_rocky = preflight_init(ctx_rocky, opts_fw)
+            self.assertTrue(pre_rocky.has_firewalld)
+            self.assertEqual(pre_rocky.firewall_backend, FirewallBackend.NONE)
+            plan_rocky = build_init_plan(ctx_rocky, opts_fw, pre_rocky)
+            assert plan_rocky.firewall_plan is not None
+            self.assertEqual(plan_rocky.firewall_plan.target_backend, FirewallBackend.FIREWALLD)
+            self.assertEqual(plan_rocky.firewall_plan.os_family, "rhel")
+            self.assertTrue(
+                any(cmd.startswith("firewall-offline-cmd ") for cmd in plan_rocky.firewall_plan.commands_preview)
+            )
+            self.assertEqual(
+                plan_rocky.firewall_plan.commands_preview[-1],
+                "systemctl enable --now firewalld",
+            )
+
+            # 3) Debian 12 with same available tools prioritizes UFW over firewalld.
+            sys_deb = make_system_adapter(
+                root / "deb", runner_rocky, is_root=True, os_id="debian", os_version="12"
+            )
+            ctx_deb = ExecutionContext.create(
+                system=sys_deb,
+                stdout=io.StringIO(),
+                stderr=io.StringIO(),
+                non_interactive=True,
+            )
+            pre_deb = preflight_init(ctx_deb, opts_fw)
+            plan_deb = build_init_plan(ctx_deb, opts_fw, pre_deb)
+            assert plan_deb.firewall_plan is not None
+            self.assertEqual(plan_deb.firewall_plan.target_backend, FirewallBackend.UFW)
+            self.assertEqual(plan_deb.firewall_plan.os_family, "debian")
+
+            # 4) Manual PreflightResult without _firewall_state propagates has_firewalld, os_family, and paths.
+            manual_pre = PreflightResult(
+                is_root=True,
+                os_id="rocky",
+                os_version="9.4",
+                os_supported=True,
+                tun_available=True,
+                wg_installed=True,
+                wg_quick_installed=True,
+                external_nic="eth0",
+                public_ip="203.0.113.10",
+                firewall_backend=FirewallBackend.NONE,
+                has_firewalld=True,
+                has_ufw=True,
+                has_nft=False,
+                has_iptables=True,
+                ssh_detection=SSHDetectionResult(ports=[22]),
+            )
+            manual_plan = build_init_plan(ctx_rocky, opts_fw, manual_pre)
+            assert manual_plan.firewall_plan is not None
+            self.assertEqual(manual_plan.firewall_plan.target_backend, FirewallBackend.FIREWALLD)
+            self.assertEqual(manual_plan.firewall_plan.os_family, "rhel")
+
+            manual_nft_pre = PreflightResult(
+                is_root=True,
+                os_id="rhel",
+                os_version="9.4",
+                os_supported=True,
+                tun_available=True,
+                wg_installed=True,
+                wg_quick_installed=True,
+                external_nic="eth0",
+                public_ip="203.0.113.10",
+                firewall_backend=FirewallBackend.NONE,
+                has_nft=True,
+                has_firewalld=False,
+                ssh_detection=SSHDetectionResult(ports=[22]),
+            )
+            manual_nft_plan = build_init_plan(
+                ctx_rocky, InitOptions(endpoint="203.0.113.10", enable_firewall=True), manual_nft_pre
+            )
+            assert manual_nft_plan.firewall_plan is not None
+            self.assertEqual(manual_nft_plan.firewall_plan.target_backend, FirewallBackend.NFTABLES)
+            self.assertEqual(manual_nft_plan.firewall_plan.os_family, "rhel")
+            self.assertTrue(
+                any(
+                    str(ctx_rocky.system.paths.nftables_sysconfig_conf) in cmd
+                    for cmd in manual_nft_plan.firewall_plan.commands_preview
+                )
+            )
+
+            manual_active_fwd_pre = PreflightResult(
+                is_root=True,
+                os_id="rocky",
+                os_version="9.4",
+                os_supported=True,
+                tun_available=True,
+                wg_installed=True,
+                wg_quick_installed=True,
+                external_nic="eth0",
+                public_ip="203.0.113.10",
+                firewall_backend=FirewallBackend.FIREWALLD,
+                has_firewalld=True,
+                has_nft=True,
+                ssh_detection=SSHDetectionResult(ports=[22]),
+            )
+            manual_active_fwd_plan = build_init_plan(
+                ctx_rocky, InitOptions(endpoint="203.0.113.10"), manual_active_fwd_pre
+            )
+            assert manual_active_fwd_plan.firewall_plan is not None
+            self.assertEqual(
+                manual_active_fwd_plan.firewall_plan.target_backend, FirewallBackend.FIREWALLD
+            )
+            self.assertFalse(manual_active_fwd_plan.firewall_plan.enabling_from_inactive)
+            self.assertEqual(manual_active_fwd_plan.firewall_plan.os_family, "rhel")
+
+            # 5) None of ufw/firewalld/nft/iptables installed -> live Exit 3 message + dry-run requirement.
+            runner_nofw = make_standard_runner(
+                has_ufw=False,
+                has_firewalld=False,
+                has_nft=False,
+                has_iptables=False,
+                has_ip6tables=False,
+            )
+            sys_nofw = make_system_adapter(
+                root / "nofw", runner_nofw, is_root=True, os_id="rocky", os_version="9.4"
+            )
+            ctx_nofw_live = ExecutionContext.create(
+                system=sys_nofw, stdout=io.StringIO(), stderr=io.StringIO(), non_interactive=True
+            )
+            with self.assertRaises(WgEnvironmentError) as nofw_err:
+                preflight_init(ctx_nofw_live, opts_fw)
+            self.assertEqual(nofw_err.exception.exit_code, ExitCode.ENV_ERROR)
+            self.assertEqual(
+                str(nofw_err.exception),
+                "Cannot enable firewall: none of 'ufw', 'firewalld', 'nft', or 'iptables' is installed.",
+            )
+
+            ctx_nofw_dry = ExecutionContext.create(
+                dry_run=True, system=sys_nofw, stdout=io.StringIO(), stderr=io.StringIO(), non_interactive=True
+            )
+            pre_nofw_dry = preflight_init(ctx_nofw_dry, opts_fw)
+            plan_nofw_dry = build_init_plan(ctx_nofw_dry, opts_fw, pre_nofw_dry)
+            self.assertIn(
+                "firewall backend (ufw, firewalld, nftables, or iptables)",
+                plan_nofw_dry.execution_plan.dry_run_requirements,
+            )
+            assert plan_nofw_dry.firewall_plan is not None
+            self.assertEqual(plan_nofw_dry.firewall_plan.os_family, "rhel")
+
+    def test_m17_dnf_plan_commands_and_dry_run_supported_os_label(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            runner_miss = make_standard_runner(wg_installed=False, qrencode_installed=False)
+
+            # 1) Rocky 9 init & peer add install_deps PlanSteps use dnf install -y -q.
+            sys_rocky = make_system_adapter(
+                root / "rocky", runner_miss, is_root=True, os_id="rocky", os_version="9.4"
+            )
+            ctx_rocky = ExecutionContext.create(
+                system=sys_rocky, stdout=io.StringIO(), stderr=io.StringIO(), non_interactive=True
+            )
+            init_opts = InitOptions(endpoint="203.0.113.10", auto_install_deps=True)
+            pre_init_r = preflight_init(ctx_rocky, init_opts)
+            plan_init_r = build_init_plan(ctx_rocky, init_opts, pre_init_r)
+            step_init_r = next(s for s in plan_init_r.execution_plan.steps if s.step_id == "install_deps")
+            self.assertEqual(step_init_r.commands, ["dnf install -y -q wireguard-tools"])
+
+            write_sample_server(ctx_rocky, with_peer=False)
+            pa_opts = PeerAddOptions(name="alice", qr=True, auto_install_deps=True)
+            pre_pa_r = preflight_peer_add(ctx_rocky, pa_opts)
+            self.assertEqual((pre_pa_r.env.os_id, pre_pa_r.env.os_version, pre_pa_r.env.os_supported), ("rocky", "9.4", True))
+            plan_pa_r = build_peer_add_plan(ctx_rocky, pa_opts, pre_pa_r)
+            step_pa_r = next(s for s in plan_pa_r.execution_plan.steps if s.step_id == "install_deps")
+            self.assertEqual(step_pa_r.commands, ["dnf install -y -q wireguard-tools qrencode"])
+
+            # 2) Ubuntu 24.04 preserves apt-get update -qq + apt-get install -y -qq.
+            sys_ubu = make_system_adapter(
+                root / "ubu", runner_miss, is_root=True, os_id="ubuntu", os_version="24.04"
+            )
+            ctx_ubu = ExecutionContext.create(
+                system=sys_ubu, stdout=io.StringIO(), stderr=io.StringIO(), non_interactive=True
+            )
+            pre_init_u = preflight_init(ctx_ubu, init_opts)
+            plan_init_u = build_init_plan(ctx_ubu, init_opts, pre_init_u)
+            step_init_u = next(s for s in plan_init_u.execution_plan.steps if s.step_id == "install_deps")
+            self.assertEqual(
+                step_init_u.commands,
+                ["apt-get update -qq", "apt-get install -y -qq wireguard-tools"],
+            )
+
+            write_sample_server(ctx_ubu, with_peer=False)
+            pre_pa_u = preflight_peer_add(ctx_ubu, pa_opts)
+            self.assertEqual((pre_pa_u.env.os_id, pre_pa_u.env.os_version, pre_pa_u.env.os_supported), ("ubuntu", "24.04", True))
+            plan_pa_u = build_peer_add_plan(ctx_ubu, pa_opts, pre_pa_u)
+            step_pa_u = next(s for s in plan_pa_u.execution_plan.steps if s.step_id == "install_deps")
+            self.assertEqual(
+                step_pa_u.commands,
+                ["apt-get update -qq", "apt-get install -y -qq wireguard-tools qrencode"],
+            )
+
+            # 3) Unsupported OS dry-run requirement displays full v0.2.0 supported OS label.
+            sys_el8 = make_system_adapter(
+                root / "el8", runner_miss, is_root=False, os_id="centos", os_version="8"
+            )
+            ctx_el8 = ExecutionContext.create(
+                dry_run=True, system=sys_el8, stdout=io.StringIO(), stderr=io.StringIO(), non_interactive=True
+            )
+            pre_el8 = preflight_init(ctx_el8, InitOptions(endpoint="203.0.113.10"))
+            plan_el8 = build_init_plan(ctx_el8, InitOptions(endpoint="203.0.113.10"), pre_el8)
+            self.assertIn(
+                "supported OS (Ubuntu 22.04/24.04, Debian 12, "
+                "RHEL/Rocky/AlmaLinux/Oracle Linux/CentOS Stream 9/10, Fedora 40+)",
+                plan_el8.execution_plan.dry_run_requirements,
+            )
+
+    def test_m17_selinux_restorecon_wiring_and_mode_guards(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+
+            # 1) Live init + peer add + peer remove under SELinux Enforcing.
+            live1_fwd_dir = SystemPaths.under_root(root / "live1").firewalld_dir
+            runner1 = make_standard_runner(
+                has_firewalld=True,
+                firewalld_active=True,
+                firewalld_dir=live1_fwd_dir,
+                selinux_mode="Enforcing",
+                has_restorecon=True,
+                iface_up=True,
+            )
+            sys1 = make_system_adapter(
+                root / "live1", runner1, is_root=True, os_id="rocky", os_version="9.4"
+            )
+            ctx1 = ExecutionContext.create(
+                system=sys1, stdout=io.StringIO(), stderr=io.StringIO(), non_interactive=True
+            )
+            init_res = run_init(ctx1, InitOptions(endpoint="203.0.113.10"))
+            self.assertTrue(init_res.verified)
+            rc_calls1 = [c.args for c in runner1.calls if c.args and c.args[0] == "restorecon"]
+            self.assertIn(
+                ("restorecon", str(ctx1.config_dir), str(ctx1.config_path), str(ctx1.clients_dir)),
+                rc_calls1,
+            )
+            self.assertIn(("restorecon", str(sys1.paths.sysctl_conf_path)), rc_calls1)
+            self.assertIn(("restorecon", "-R", str(sys1.paths.firewalld_dir)), rc_calls1)
+
+            # peer add with stored client config relabels BEFORE wg syncconf, never external --output.
+            runner1.calls.clear()
+            ext_dir = ensure_secure_dir(root / "ext-out", mode=0o700)
+            ext_path = ext_dir / "alice-ext.conf"
+            run_peer_add(ctx1, PeerAddOptions(name="alice", output_path=ext_path))
+            args1 = [c.args for c in runner1.calls]
+            pa_rc_idx = args1.index(
+                (
+                    "restorecon",
+                    str(ctx1.config_dir),
+                    str(ctx1.config_path),
+                    str(ctx1.clients_dir),
+                    str(ctx1.client_config_path("alice")),
+                )
+            )
+            sync_idx = next(i for i, a in enumerate(args1) if a[:2] == ("wg", "syncconf"))
+            self.assertLess(pa_rc_idx, sync_idx)
+            self.assertFalse(any(str(ext_path) in a for a in args1 if a and a[0] == "restorecon"))
+
+            # peer add with store_client_key=False omits non-existent clients/bob.conf.
+            runner1.calls.clear()
+            run_peer_add(
+                ctx1,
+                PeerAddOptions(name="bob", store_client_key=False, print_stdout=True),
+            )
+            bob_rc = [c.args for c in runner1.calls if c.args and c.args[0] == "restorecon"]
+            self.assertEqual(bob_rc, [("restorecon", str(ctx1.config_dir), str(ctx1.config_path))])
+
+            # peer remove unlinks alice.conf and NEVER passes unlinked file to restorecon.
+            runner1.calls.clear()
+            run_peer_remove(ctx1, PeerRemoveOptions(name="alice", yes=True))
+            rm_rc = [c.args for c in runner1.calls if c.args and c.args[0] == "restorecon"]
+            self.assertEqual(rm_rc, [("restorecon", str(ctx1.config_dir), str(ctx1.config_path))])
+            self.assertFalse(ctx1.client_config_path("alice").exists())
+
+            # 2) init --force archive restorecon + rollback relabeling on existing pre-run files & symlinks skipped.
+            runner_rb = make_standard_runner(
+                has_firewalld=False,
+                selinux_mode="Enforcing",
+                has_restorecon=True,
+                iface_up=True,
+            )
+            sys_rb = make_system_adapter(
+                root / "rb", runner_rb, is_root=True, os_id="rocky", os_version="9.4"
+            )
+            sys_rb.paths.sysctl_conf_path.parent.mkdir(parents=True, exist_ok=True)
+            sys_rb.paths.sysctl_conf_path.write_text("net.ipv4.ip_forward = 1\n", encoding="utf-8")
+            ctx_rb = ExecutionContext.create(
+                system=sys_rb, stdout=io.StringIO(), stderr=io.StringIO(), non_interactive=True
+            )
+            write_sample_server(ctx_rb, with_peer=True, peer_name="alice")
+            runner_rb.set_response(
+                ["systemctl", "enable", "--now", "wg-quick@wg0"],
+                CommandResult(("systemctl", "enable", "--now", "wg-quick@wg0"), 1, "", "boom"),
+            )
+            with self.assertRaises(WgRollbackSucceededError):
+                run_init(ctx_rb, InitOptions(endpoint="203.0.113.10", force=True))
+            rb_rc = [c.args for c in runner_rb.calls if c.args and c.args[0] == "restorecon"]
+            archives = list(ctx_rb.backups_dir.glob("wg0-*"))
+            self.assertEqual(len(archives), 1)
+            self.assertIn(("restorecon", "-R", str(ctx_rb.backups_dir), str(archives[0])), rb_rc)
+            self.assertIn(
+                (
+                    "restorecon",
+                    str(ctx_rb.config_dir),
+                    str(ctx_rb.config_path),
+                    str(ctx_rb.clients_dir),
+                    str(ctx_rb.client_config_path("alice")),
+                ),
+                rb_rc,
+            )
+            self.assertIn(("restorecon", str(sys_rb.paths.sysctl_conf_path)), rb_rc)
+
+            # Symlink & missing targets passed to _restore_wireguard_selinux_context are safely skipped.
+            sym_path = root / "rb-symlink.conf"
+            os.symlink(ctx_rb.client_config_path("alice"), sym_path)
+            runner_rb.calls.clear()
+            _restore_wireguard_selinux_context(
+                ctx_rb,
+                include_config_dir=True,
+                include_config_file=True,
+                include_clients_dir=True,
+                extra_files=[ctx_rb.client_config_path("alice"), sym_path, root / "missing.conf"],
+            )
+            helper_rc = [c.args for c in runner_rb.calls if c.args and c.args[0] == "restorecon"]
+            self.assertEqual(
+                helper_rc,
+                [
+                    (
+                        "restorecon",
+                        str(ctx_rb.config_dir),
+                        str(ctx_rb.config_path),
+                        str(ctx_rb.clients_dir),
+                        str(ctx_rb.client_config_path("alice")),
+                    )
+                ],
+            )
+
+            # 3) Fresh init rollback (config_dir & sysctl_conf did NOT exist before): never calls restorecon during undo!
+            runner_fresh = make_standard_runner(
+                has_firewalld=False,
+                selinux_mode="Enforcing",
+                has_restorecon=True,
+            )
+            runner_fresh.set_response(
+                ["systemctl", "enable", "--now", "wg-quick@wg0"],
+                CommandResult(("systemctl", "enable", "--now", "wg-quick@wg0"), 1, "", "boom"),
+            )
+            sys_fresh = make_system_adapter(
+                root / "fresh", runner_fresh, is_root=True, os_id="rocky", os_version="9.4"
+            )
+            ctx_fresh = ExecutionContext.create(
+                system=sys_fresh, stdout=io.StringIO(), stderr=io.StringIO(), non_interactive=True
+            )
+            with self.assertRaises(WgRollbackSucceededError):
+                run_init(ctx_fresh, InitOptions(endpoint="203.0.113.10"))
+            # Forward wrote config + sysctl (2 restorecon calls); undo deleted them so 0 extra restorecon calls.
+            fresh_rc = [c.args for c in runner_fresh.calls if c.args and c.args[0] == "restorecon"]
+            self.assertEqual(len(fresh_rc), 2)
+            self.assertFalse(ctx_fresh.config_dir.exists())
+            self.assertFalse(sys_fresh.paths.sysctl_conf_path.exists())
+
+            # 4) peer add rollback restores orphan or unlinks new client file safely without relabeling unlinked file.
+            runner_pa_rb = make_standard_runner(
+                selinux_mode="Enforcing",
+                has_restorecon=True,
+                iface_up=True,
+            )
+            sys_pa_rb = make_system_adapter(
+                root / "pa-rb", runner_pa_rb, is_root=True, os_id="rocky", os_version="9.4"
+            )
+            ctx_pa_rb = ExecutionContext.create(
+                system=sys_pa_rb, stdout=io.StringIO(), stderr=io.StringIO(), non_interactive=True
+            )
+            write_sample_server(ctx_pa_rb, with_peer=False)
+            runner_pa_rb.set_response(
+                ["qrencode", "-t", "ASCII"],
+                CommandResult(("qrencode", "-t", "ASCII"), 1, "", "qr fail"),
+            )
+            with self.assertRaises(WgRollbackSucceededError):
+                run_peer_add(
+                    ctx_pa_rb,
+                    PeerAddOptions(name="carol", qr=True, qr_format=QrFormat.ASCII),
+                )
+            pa_rb_rc = [c.args for c in runner_pa_rb.calls if c.args and c.args[0] == "restorecon"]
+            self.assertEqual(len(pa_rb_rc), 2)
+            self.assertIn(str(ctx_pa_rb.client_config_path("carol")), pa_rb_rc[0])
+            self.assertNotIn(str(ctx_pa_rb.client_config_path("carol")), pa_rb_rc[1])
+
+            # 5) peer remove rollback restores alice.conf and relabels it.
+            write_sample_server(ctx_pa_rb, with_peer=True, peer_name="alice")
+            runner_pa_rb.calls.clear()
+            # Trigger failure on the forward wg syncconf, then succeed on rollback wg syncconf.
+            with mock.patch("wg_setup.service._sync_live_interface", side_effect=[ExecutionError("sync boom"), None]):
+                with self.assertRaises(WgRollbackSucceededError):
+                    run_peer_remove(ctx_pa_rb, PeerRemoveOptions(name="alice", yes=True))
+            rm_rb_rc = [c.args for c in runner_pa_rb.calls if c.args and c.args[0] == "restorecon"]
+            self.assertEqual(
+                rm_rb_rc,
+                [
+                    ("restorecon", str(ctx_pa_rb.config_dir), str(ctx_pa_rb.config_path)),
+                    (
+                        "restorecon",
+                        str(ctx_pa_rb.config_dir),
+                        str(ctx_pa_rb.config_path),
+                        str(ctx_pa_rb.clients_dir),
+                        str(ctx_pa_rb.client_config_path("alice")),
+                    ),
+                ],
+            )
+
+            # 6) Mode guards: --dry-run, --output-only, and non-system --config-dir NEVER invoke restorecon or getenforce.
+            for label, kwargs in (
+                ("dry_run", {"dry_run": True}),
+                ("output_only", {"output_only": True}),
+                ("non_system", {"config_dir": root / "custom-isolated"}),
+            ):
+                runner_g = make_standard_runner(
+                    has_firewalld=True,
+                    firewalld_active=True,
+                    selinux_mode="Enforcing",
+                    has_restorecon=True,
+                )
+                sys_g = make_system_adapter(
+                    root / f"guard-{label}",
+                    runner_g,
+                    is_root=(label != "non_system"),
+                    os_id="rocky",
+                    os_version="9.4",
+                )
+                ctx_g = ExecutionContext.create(
+                    system=sys_g,
+                    stdout=io.StringIO(),
+                    stderr=io.StringIO(),
+                    non_interactive=True,
+                    **kwargs,
+                )
+                run_init(ctx_g, InitOptions(endpoint="203.0.113.10"))
+                if label == "dry_run":
+                    write_sample_server(ctx_g, with_peer=True, peer_name="alice")
+                    run_peer_add(ctx_g, PeerAddOptions(name="bob"))
+                else:
+                    run_peer_add(ctx_g, PeerAddOptions(name="alice"))
+                run_peer_remove(ctx_g, PeerRemoveOptions(name="alice", yes=True))
+                forbidden = [
+                    c.args for c in runner_g.calls if c.args and c.args[0] in ("restorecon", "getenforce")
+                ]
+                self.assertEqual(forbidden, [], f"Unexpected SELinux call in {label}: {forbidden}")
 
 
 if __name__ == "__main__":

@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import os
 from pathlib import Path
+import re
 import subprocess
 import sys
 import tempfile
@@ -909,6 +910,115 @@ class TestM12CliAuditRegressions(unittest.TestCase):
         self.assertEqual(rc2, int(ExitCode.RUNTIME_ERROR))
         self.assertIn(REDACTED_VALUE, err2.getvalue())
         assert_no_secrets_leaked(err2.getvalue(), PEER1_PRIV)
+
+    def test_m17_auto_install_help_text_and_rhel_dnf_dispatch(self) -> None:
+        # 1) All 3 --auto-install-deps --help strings show apt-get/dnf on stdout only in 7-bit ASCII.
+        expected_help = {
+            ("init", "--help"): "Automatically install missing system packages via apt-get/dnf (system mode only).",
+            ("peer", "add", "--help"): "Automatically install missing system packages via apt-get/dnf (system mode only).",
+            ("peer", "qr", "--help"): "Automatically install missing qrencode via apt-get/dnf (system mode only).",
+        }
+        for argv, expected_snippet in expected_help.items():
+            out_h = EncodedStringIO()
+            err_h = EncodedStringIO()
+            rc_h = main(list(argv), stdout=out_h, stderr=err_h)
+            self.assertEqual(rc_h, 0)
+            self.assertEqual(err_h.getvalue(), "")
+            unwrapped_help = re.sub(r"apt-\n\s+", "apt-", out_h.getvalue())
+            normalized_help = " ".join(unwrapped_help.split())
+            self.assertIn(expected_snippet, normalized_help)
+            assert_pure_ascii_7bit(out_h.getvalue())
+
+        parser = build_parser()
+        sub_actions = [a for a in parser._actions if hasattr(a, "choices") and isinstance(a.choices, dict)]
+        root_choices = sub_actions[0].choices
+        init_help = next(a.help for a in root_choices["init"]._actions if "--auto-install-deps" in a.option_strings)
+        self.assertEqual(init_help, expected_help[("init", "--help")])
+        peer_sub = [a for a in root_choices["peer"]._actions if hasattr(a, "choices") and isinstance(a.choices, dict)][0].choices
+        pa_help = next(a.help for a in peer_sub["add"]._actions if "--auto-install-deps" in a.option_strings)
+        pqr_help = next(a.help for a in peer_sub["qr"]._actions if "--auto-install-deps" in a.option_strings)
+        self.assertEqual(pa_help, expected_help[("peer", "add", "--help")])
+        self.assertEqual(pqr_help, expected_help[("peer", "qr", "--help")])
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+
+            # 2) Rocky 9 init + peer add + peer qr --auto-install-deps dispatch via dnf with stream isolation.
+            runner_ok = make_standard_runner(
+                wg_installed=False,
+                qrencode_installed=False,
+                has_firewalld=True,
+                firewalld_active=True,
+                selinux_mode="Enforcing",
+            )
+            sys_ok = make_system_adapter(
+                root / "rocky-ok", runner_ok, is_root=True, os_id="rocky", os_version="9.4"
+            )
+            out_i, err_i = EncodedStringIO(), EncodedStringIO()
+            rc_i = main(
+                ["init", "--non-interactive", "--auto-install-deps", "--endpoint", "203.0.113.10"],
+                system=sys_ok,
+                stdin=EncodedStringIO("", is_tty=False),
+                stdout=out_i,
+                stderr=err_i,
+            )
+            self.assertEqual(rc_i, int(ExitCode.OK), err_i.getvalue())
+            self.assertEqual(out_i.getvalue(), "")
+            self.assertIn("Installed: wireguard-tools", err_i.getvalue())
+            self.assertIn(("dnf", "install", "-y", "-q", "wireguard-tools"), [c.args for c in runner_ok.calls])
+            self.assertFalse(any(c.args[0] == "apt-get" for c in runner_ok.calls))
+
+            out_q, err_q = EncodedStringIO(), EncodedStringIO()
+            rc_pa = main(
+                ["peer", "add", "alice", "--non-interactive", "--auto-install-deps", "--qr", "--qr-format", "ascii"],
+                system=sys_ok,
+                stdin=EncodedStringIO("", is_tty=False),
+                stdout=out_q,
+                stderr=err_q,
+            )
+            self.assertEqual(rc_pa, int(ExitCode.OK), err_q.getvalue())
+            self.assertEqual(out_q.getvalue().strip(), "### QR-ASCII ###")
+            self.assertIn("Installed: qrencode", err_q.getvalue())
+            self.assertIn(("dnf", "install", "-y", "-q", "qrencode"), [c.args for c in runner_ok.calls])
+
+            # Reset qrencode missing to also test peer qr --auto-install-deps dnf dispatch.
+            runner_ok.which_map["qrencode"] = None
+            out_pqr, err_pqr = EncodedStringIO(), EncodedStringIO()
+            rc_pqr = main(
+                ["peer", "qr", "alice", "--non-interactive", "--auto-install-deps", "--qr-format", "ascii"],
+                system=sys_ok,
+                stdin=EncodedStringIO("", is_tty=False),
+                stdout=out_pqr,
+                stderr=err_pqr,
+            )
+            self.assertEqual(rc_pqr, int(ExitCode.OK), err_pqr.getvalue())
+            self.assertEqual(out_pqr.getvalue().strip(), "### QR-ASCII ###")
+
+            # 3) Rocky 9 dnf failure maps to Exit 3 with EPEL/CRB guidance and zero repo-enabling commands.
+            runner_epel = make_standard_runner(wg_installed=False, qrencode_installed=False)
+            runner_epel.set_response(
+                ["dnf", "install", "-y", "-q", "wireguard-tools"],
+                CommandResult(("dnf", "install", "-y", "-q", "wireguard-tools"), 1, "", "No match for argument: wireguard-tools"),
+            )
+            sys_epel = make_system_adapter(
+                root / "rocky-epel", runner_epel, is_root=True, os_id="rocky", os_version="9.4"
+            )
+            out_ep, err_ep = EncodedStringIO(), EncodedStringIO()
+            rc_ep = main(
+                ["init", "--non-interactive", "--auto-install-deps", "--endpoint", "203.0.113.10"],
+                system=sys_epel,
+                stdin=EncodedStringIO("", is_tty=False),
+                stdout=out_ep,
+                stderr=err_ep,
+            )
+            self.assertEqual(rc_ep, int(ExitCode.ENV_ERROR))
+            self.assertEqual(out_ep.getvalue(), "")
+            self.assertIn("epel-release", err_ep.getvalue())
+            self.assertIn("crb", err_ep.getvalue().lower())
+            assert_pure_ascii_7bit(err_ep.getvalue())
+            self.assertFalse(
+                any("epel" in " ".join(c.args) or "config-manager" in " ".join(c.args) for c in runner_epel.calls)
+            )
 
 
 if __name__ == "__main__":

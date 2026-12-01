@@ -69,12 +69,78 @@ class TestModesAndSecurityE2E(unittest.TestCase):
             )
             self.assertEqual(code_sys, 0, err_sys.getvalue())
             self.assertIn("[DRY-RUN: requires root privileges (sudo)]", out_sys.getvalue())
-            self.assertIn("[DRY-RUN: requires supported OS", out_sys.getvalue())
+            self.assertIn(
+                "[DRY-RUN: requires supported OS (Ubuntu 22.04/24.04, Debian 12, "
+                "RHEL/Rocky/AlmaLinux/Oracle Linux/CentOS Stream 9/10, Fedora 40+)]",
+                out_sys.getvalue(),
+            )
             self.assertIn("[DRY-RUN: requires /dev/net/tun device]", out_sys.getvalue())
             self.assertIn("[DRY-RUN: requires wireguard-tools (wg, wg-quick)]", out_sys.getvalue())
             self.assertIn(DRY_RUN_KEY_PLACEHOLDER, out_sys.getvalue())
             self.assertFalse(sys_adapter.paths.default_config_dir.exists())
             assert_pure_ascii_7bit(out_sys.getvalue())
+
+            # 1b) Rocky 9 --dry-run with firewalld + dnf + SELinux Enforcing executes zero mutating commands
+            fwd_dry_dir = root / "rocky-dry-root" / "etc" / "firewalld"
+            runner_rocky_dry = make_standard_runner(
+                wg_installed=False,
+                qrencode_installed=False,
+                has_firewalld=True,
+                firewalld_active=False,
+                firewalld_dir=fwd_dry_dir,
+                selinux_mode="Enforcing",
+                has_restorecon=True,
+                public_ip="93.184.216.78",
+            )
+            sys_rocky_dry = make_system_adapter(
+                root / "rocky-dry-root",
+                runner_rocky_dry,
+                is_root=False,
+                tun_available=False,
+                os_id="rocky",
+                os_version="9.4",
+            )
+            out_rd, err_rd = EncodedStringIO(), EncodedStringIO()
+            code_rd = main(
+                [
+                    "init",
+                    "--non-interactive",
+                    "--dry-run",
+                    "--enable-firewall",
+                    "--auto-install-deps",
+                ],
+                system=sys_rocky_dry,
+                stdin=EncodedStringIO("", is_tty=False),
+                stdout=out_rd,
+                stderr=err_rd,
+            )
+            self.assertEqual(code_rd, 0, err_rd.getvalue())
+            self.assertIn("dnf install -y -q wireguard-tools", out_rd.getvalue())
+            self.assertIn("firewall-offline-cmd", out_rd.getvalue())
+            self.assertNotIn("apt-get", out_rd.getvalue())
+            self.assertFalse(sys_rocky_dry.paths.default_config_dir.exists())
+            self.assertFalse(fwd_dry_dir.exists())
+            for call in runner_rocky_dry.calls:
+                cmd0 = call.args[0]
+                self.assertNotIn(
+                    cmd0,
+                    ("apt-get", "dnf", "firewall-offline-cmd", "restorecon", "sysctl"),
+                )
+                if cmd0 == "systemctl":
+                    self.assertIn(call.args[1], ("show", "is-active", "is-enabled"))
+                elif cmd0 == "firewall-cmd":
+                    self.assertNotIn("--permanent", call.args)
+                    self.assertNotIn("--reload", call.args)
+                    self.assertFalse(
+                        any(
+                            tok.startswith(("--new-", "--add-", "--change-", "--set-"))
+                            for tok in call.args
+                        )
+                    )
+                elif cmd0 == "nft":
+                    self.assertIn(call.args[1:], (("list", "ruleset"), ("-j", "list", "ruleset")))
+                elif cmd0 in ("iptables", "ip6tables"):
+                    self.assertEqual(call.args[1:], ("-S",))
 
             # 2) --dry-run overrides implicit & explicit --output-only (missing wg/qrencode still Exit 0!)
             custom_dir = root / "dry-custom"
@@ -149,7 +215,20 @@ class TestModesAndSecurityE2E(unittest.TestCase):
             assert_tree_permissions(custom_dir)
             self.assertFalse(sys_adapter.paths.sysctl_conf_path.exists())
             mutating = [
-                c.args for c in runner.calls if c.args[0] in ("systemctl", "ufw", "nft", "iptables", "apt-get")
+                c.args
+                for c in runner.calls
+                if c.args[0]
+                in (
+                    "systemctl",
+                    "ufw",
+                    "firewall-cmd",
+                    "firewall-offline-cmd",
+                    "nft",
+                    "iptables",
+                    "apt-get",
+                    "dnf",
+                    "restorecon",
+                )
             ]
             self.assertEqual(mutating, [])
 
@@ -168,7 +247,7 @@ class TestModesAndSecurityE2E(unittest.TestCase):
             self.assertIn("not synchronized (--output-only mode)", err_a.getvalue())
             self.assertFalse(any(c.args[:2] == ("wg", "syncconf") for c in runner.calls))
 
-            # 3) Missing qrencode in non-system --config-dir forbids apt-get even with --auto-install-deps (Exit 3)
+            # 3) Missing qrencode in non-system --config-dir forbids apt-get/dnf even with --auto-install-deps (Exit 3)
             runner_noqr = make_standard_runner(wg_installed=True, qrencode_installed=False)
             sys_noqr = make_system_adapter(root, runner_noqr, is_root=True)
             out_q, err_q = EncodedStringIO(), EncodedStringIO()
@@ -182,7 +261,115 @@ class TestModesAndSecurityE2E(unittest.TestCase):
                 ),
                 int(ExitCode.ENV_ERROR),
             )
-            self.assertFalse(any(c.args[0] == "apt-get" for c in runner_noqr.calls))
+            self.assertFalse(any(c.args[0] in ("apt-get", "dnf") for c in runner_noqr.calls))
+
+            # 3b) Rocky 9 + SELinux Enforcing + active firewalld in --output-only and non-system --config-dir
+            #     also forbids dnf, firewall-cmd, firewall-offline-cmd, and restorecon!
+            runner_rocky_oo = make_standard_runner(
+                wg_installed=True,
+                qrencode_installed=True,
+                has_firewalld=True,
+                firewalld_active=True,
+                selinux_mode="Enforcing",
+                has_restorecon=True,
+            )
+            sys_rocky_oo = make_system_adapter(
+                root / "rocky-oo",
+                runner_rocky_oo,
+                is_root=True,
+                os_id="rocky",
+                os_version="9.4",
+            )
+            rocky_custom_dir = root / "rocky-portable-wg"
+            for extra_args in (
+                ["--config-dir", str(rocky_custom_dir)],
+                ["--output-only"],
+            ):
+                runner_rocky_oo.calls.clear()
+                self.assertEqual(
+                    main(
+                        ["init", "--non-interactive", "--enable-firewall", "--endpoint", "vpn.rocky.test", *extra_args],
+                        system=sys_rocky_oo,
+                        stdin=EncodedStringIO("", is_tty=False),
+                        stdout=EncodedStringIO(),
+                        stderr=EncodedStringIO(),
+                    ),
+                    0,
+                )
+                self.assertEqual(
+                    main(
+                        ["peer", "add", "bob", "--non-interactive", *extra_args],
+                        system=sys_rocky_oo,
+                        stdin=EncodedStringIO("", is_tty=False),
+                        stdout=EncodedStringIO(),
+                        stderr=EncodedStringIO(),
+                    ),
+                    0,
+                )
+                self.assertEqual(
+                    main(
+                        ["peer", "remove", "bob", "--non-interactive", "--yes", *extra_args],
+                        system=sys_rocky_oo,
+                        stdin=EncodedStringIO("", is_tty=False),
+                        stdout=EncodedStringIO(),
+                        stderr=EncodedStringIO(),
+                    ),
+                    0,
+                )
+                forbidden_rocky = [
+                    c.args
+                    for c in runner_rocky_oo.calls
+                    if c.args[0]
+                    in (
+                        "systemctl",
+                        "ufw",
+                        "firewall-cmd",
+                        "firewall-offline-cmd",
+                        "nft",
+                        "iptables",
+                        "apt-get",
+                        "dnf",
+                        "restorecon",
+                        "getenforce",
+                    )
+                ]
+                self.assertEqual(forbidden_rocky, [], extra_args)
+
+            runner_rocky_noqr = make_standard_runner(
+                wg_installed=True,
+                qrencode_installed=False,
+                selinux_mode="Enforcing",
+                has_restorecon=True,
+            )
+            sys_rocky_noqr = make_system_adapter(
+                root / "rocky-noqr",
+                runner_rocky_noqr,
+                is_root=True,
+                os_id="rocky",
+                os_version="9.4",
+            )
+            self.assertEqual(
+                main(
+                    [
+                        "peer",
+                        "add",
+                        "carol",
+                        "--non-interactive",
+                        "--qr",
+                        "--auto-install-deps",
+                        "--config-dir",
+                        str(rocky_custom_dir),
+                    ],
+                    system=sys_rocky_noqr,
+                    stdin=EncodedStringIO("", is_tty=False),
+                    stdout=EncodedStringIO(),
+                    stderr=EncodedStringIO(),
+                ),
+                int(ExitCode.ENV_ERROR),
+            )
+            self.assertFalse(
+                any(c.args[0] in ("apt-get", "dnf", "restorecon", "firewall-cmd", "firewall-offline-cmd") for c in runner_rocky_noqr.calls)
+            )
 
             # 4) peer remove succeeds in --output-only even without wg installed
             runner_nowg = make_standard_runner(wg_installed=False, qrencode_installed=False)

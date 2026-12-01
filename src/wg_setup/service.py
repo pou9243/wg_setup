@@ -103,7 +103,7 @@ from .network import (
     get_server_addresses,
     merge_ssh_ports,
 )
-from .system import DryRunCommandRunner, SystemAdapter
+from .system import DryRunCommandRunner, SystemAdapter, get_os_family
 
 _T = TypeVar("_T")
 
@@ -1264,6 +1264,81 @@ def _validate_init_options(
     )
 
 
+def _lstat_mode_if_non_symlink(path: Path) -> int | None:
+    """Return st_mode when path exists and is not a symlink, otherwise None."""
+    try:
+        lst = os.lstat(path)
+    except OSError:
+        return None
+    if stat.S_ISLNK(lst.st_mode):
+        return None
+    return lst.st_mode
+
+
+def _resolve_service_os_family(os_id: str) -> str:
+    """Resolve an OS identifier to 'debian' or 'rhel', defaulting unknown to 'debian'."""
+    family = get_os_family(os_id)
+    return family if family != "unknown" else "debian"
+
+
+def _format_install_packages_commands(os_id: str, packages: Sequence[str]) -> list[str]:
+    """Format OS-aware package installation preview commands for ExecutionPlan."""
+    pkg_list = " ".join(packages)
+    if get_os_family(os_id) == "rhel":
+        return [f"dnf install -y -q {pkg_list}"]
+    return [
+        "apt-get update -qq",
+        f"apt-get install -y -qq {pkg_list}",
+    ]
+
+
+def _restore_wireguard_selinux_context(
+    ctx: ExecutionContext,
+    *,
+    include_config_dir: bool = True,
+    include_config_file: bool = True,
+    include_clients_dir: bool = False,
+    extra_files: Sequence[Path] = (),
+) -> None:
+    """Best-effort restorecon on existing non-symlink WireGuard paths in live system mode."""
+    if not ctx.is_system_mode or ctx.dry_run:
+        return
+
+    targets: list[Path] = []
+    seen: set[str] = set()
+
+    def _append_if_match(path: Path, *, want_dir: bool) -> None:
+        key = str(path)
+        if key in seen:
+            return
+        st_mode = _lstat_mode_if_non_symlink(path)
+        if st_mode is None:
+            return
+        if want_dir and stat.S_ISDIR(st_mode):
+            seen.add(key)
+            targets.append(path)
+        elif not want_dir and stat.S_ISREG(st_mode):
+            seen.add(key)
+            targets.append(path)
+
+    if include_config_dir:
+        _append_if_match(ctx.config_dir, want_dir=True)
+    if include_config_file:
+        _append_if_match(ctx.config_path, want_dir=False)
+    if include_clients_dir:
+        _append_if_match(ctx.clients_dir, want_dir=True)
+    for extra_path in extra_files:
+        _append_if_match(extra_path, want_dir=False)
+
+    if targets:
+        ctx.system.restore_selinux_context(
+            targets,
+            recursive=False,
+            system_mode=(ctx.is_system_mode and not ctx.dry_run),
+            stderr=ctx.stderr,
+        )
+
+
 def _resolve_init_firewall_and_nat(
     ctx: ExecutionContext,
     fw_state: FirewallState,
@@ -1273,18 +1348,27 @@ def _resolve_init_firewall_and_nat(
     ext_nic: str,
     enable_ipv6: bool,
     enable_firewall: bool,
+    os_family: str = "debian",
 ) -> tuple[FirewallPlan, str, list[str], list[str]]:
     """Compute FirewallPlan, NAT tool, warnings, and dry-run requirements for init."""
     warnings: list[str] = []
     dry_run_reqs: list[str] = []
+    eff_os_family = (
+        os_family if os_family in ("debian", "rhel") else _resolve_service_os_family(os_family)
+    )
 
     if (
         enable_firewall
         and fw_state.active_backend == FirewallBackend.NONE
-        and not (fw_state.has_ufw or fw_state.has_nft or fw_state.has_iptables)
+        and not (
+            fw_state.has_ufw
+            or fw_state.has_firewalld
+            or fw_state.has_nft
+            or fw_state.has_iptables
+        )
     ):
         if ctx.dry_run:
-            dry_run_reqs.append("firewall backend (ufw, nftables, or iptables)")
+            dry_run_reqs.append("firewall backend (ufw, firewalld, nftables, or iptables)")
             if not merged_ssh_ports:
                 raise ConflictError(
                     "No SSH listening ports detected; refusing to modify firewall rules to prevent "
@@ -1292,7 +1376,7 @@ def _resolve_init_firewall_and_nat(
                 )
         else:
             raise WgEnvironmentError(
-                "Cannot enable firewall: none of 'ufw', 'nft', or 'iptables' is installed."
+                "Cannot enable firewall: none of 'ufw', 'firewalld', 'nft', or 'iptables' is installed."
             )
         fw_plan = FirewallPlan(
             target_backend=FirewallBackend.NONE,
@@ -1305,6 +1389,7 @@ def _resolve_init_firewall_and_nat(
             ipv6_enabled=enable_ipv6,
             commands_preview=[],
             warnings=[],
+            os_family=eff_os_family,
         )
     else:
         fw_plan = FirewallManager.plan_rules(
@@ -1315,6 +1400,8 @@ def _resolve_init_firewall_and_nat(
             ext_nic,
             ipv6_enabled=enable_ipv6,
             enable_firewall=enable_firewall,
+            os_family=eff_os_family,
+            paths=ctx.system.paths,
         )
         warnings.extend(_sanitize_error_message(w) for w in fw_plan.warnings)
 
@@ -1392,6 +1479,7 @@ def preflight_init(ctx: ExecutionContext, options: InitOptions) -> PreflightResu
             has_nft=False,
             has_iptables=False,
             has_ip6tables=False,
+            has_firewalld=False,
             ssh_detection=SSHDetectionResult(),
             existing_routes=[],
             output_only=True,
@@ -1416,7 +1504,10 @@ def preflight_init(ctx: ExecutionContext, options: InitOptions) -> PreflightResu
         if not is_root:
             dry_run_reqs.append("root privileges (sudo)")
         if not os_supported:
-            dry_run_reqs.append("supported OS (Ubuntu 22.04/24.04 or Debian 12)")
+            dry_run_reqs.append(
+                "supported OS (Ubuntu 22.04/24.04, Debian 12, "
+                "RHEL/Rocky/AlmaLinux/Oracle Linux/CentOS Stream 9/10, Fedora 40+)"
+            )
         if not tun_available:
             dry_run_reqs.append("/dev/net/tun device")
         if missing_packages:
@@ -1459,6 +1550,7 @@ def preflight_init(ctx: ExecutionContext, options: InitOptions) -> PreflightResu
         ext_nic=ext_nic,
         enable_ipv6=options.enable_ipv6,
         enable_firewall=options.enable_firewall,
+        os_family=_resolve_service_os_family(os_id),
     )
     warnings.extend(fw_nat_warnings)
     dry_run_reqs.extend(fw_nat_dry_reqs)
@@ -1486,6 +1578,7 @@ def preflight_init(ctx: ExecutionContext, options: InitOptions) -> PreflightResu
         has_nft=fw_state.has_nft,
         has_iptables=fw_state.has_iptables,
         has_ip6tables=fw_state.has_ip6tables,
+        has_firewalld=fw_state.has_firewalld,
         ssh_detection=ssh_detection,
         existing_routes=existing_routes,
         output_only=False,
@@ -1532,6 +1625,7 @@ def build_init_plan(
 
     fw_state: FirewallState | None = getattr(preflight, "_firewall_state", None)
     fw_plan: FirewallPlan | None = None
+    eff_os_id = preflight.os_id or ctx.system.detect_os()[0]
 
     if ctx.is_system_mode:
         check_subnet_route_conflict(
@@ -1549,6 +1643,8 @@ def build_init_plan(
                 has_ip6tables=preflight.has_ip6tables,
                 ipv6_kernel_available=preflight.ipv6_kernel_available,
                 ufw_active=(preflight.firewall_backend == FirewallBackend.UFW),
+                has_firewalld=preflight.has_firewalld,
+                firewalld_active=(preflight.firewall_backend == FirewallBackend.FIREWALLD),
             )
         fw_plan, nat_tool, fw_nat_warnings, fw_nat_dry_reqs = _resolve_init_firewall_and_nat(
             ctx,
@@ -1558,6 +1654,7 @@ def build_init_plan(
             ext_nic=ext_nic,
             enable_ipv6=options.enable_ipv6,
             enable_firewall=options.enable_firewall,
+            os_family=_resolve_service_os_family(eff_os_id),
         )
         target_backend_for_nat = fw_plan.target_backend
 
@@ -1622,10 +1719,9 @@ def build_init_plan(
             PlanStep(
                 step_id="install_deps",
                 description=f"Install missing packages: {', '.join(preflight.missing_packages)}",
-                commands=[
-                    "apt-get update -qq",
-                    f"apt-get install -y -qq {' '.join(preflight.missing_packages)}",
-                ],
+                commands=_format_install_packages_commands(
+                    eff_os_id, preflight.missing_packages
+                ),
                 dry_run_note=(
                     f"install {', '.join(preflight.missing_packages)}" if ctx.dry_run else None
                 ),
@@ -1862,6 +1958,13 @@ def execute_init(
         if options.force and preflight.config_exists:
             archived = archive_config_dir(ctx.config_dir, ctx.interface_name)
             archive_dir_ref[0] = archived
+            if ctx.is_system_mode and not ctx.dry_run:
+                ctx.system.restore_selinux_context(
+                    [ctx.backups_dir, archived],
+                    recursive=True,
+                    system_mode=(ctx.is_system_mode and not ctx.dry_run),
+                    stderr=ctx.stderr,
+                )
             undo_stack.record_not_touched(
                 "archive_config",
                 f"Archived existing configuration retained at {archived}",
@@ -1888,10 +1991,34 @@ def execute_init(
                 f"Previous wg-quick@{ctx.interface_name} was inactive and disabled",
             )
 
+        def _undo_restore_files() -> None:
+            restore_config_snapshot(tx_snapshot_dir, ctx.config_dir, ctx.interface_name)
+            if config_dir_existed_before:
+                restored_clients: list[Path] = []
+                clients_mode = _lstat_mode_if_non_symlink(ctx.clients_dir)
+                if clients_mode is not None and stat.S_ISDIR(clients_mode):
+                    try:
+                        entries = sorted(os.scandir(ctx.clients_dir), key=lambda e: e.name)
+                    except OSError:
+                        entries = []
+                    for entry in entries:
+                        if entry.name.endswith(".conf"):
+                            candidate = Path(entry.path)
+                            cand_mode = _lstat_mode_if_non_symlink(candidate)
+                            if cand_mode is not None and stat.S_ISREG(cand_mode):
+                                restored_clients.append(candidate)
+                _restore_wireguard_selinux_context(
+                    ctx,
+                    include_config_dir=True,
+                    include_config_file=True,
+                    include_clients_dir=True,
+                    extra_files=restored_clients,
+                )
+
         undo_stack.record(
             "restore_files",
             f"Restore {ctx.config_path} and {ctx.clients_dir} from transaction snapshot",
-            lambda: restore_config_snapshot(tx_snapshot_dir, ctx.config_dir, ctx.interface_name),
+            _undo_restore_files,
         )
         ensure_secure_dir(ctx.config_dir, mode=0o700)
         _clear_client_configs(ctx.clients_dir)
@@ -1903,15 +2030,38 @@ def execute_init(
             check_managed_dir=True,
             allow_overwrite=True,
         )
+        _restore_wireguard_selinux_context(
+            ctx,
+            include_config_dir=True,
+            include_config_file=True,
+            include_clients_dir=True,
+        )
 
         sysctl_applied = False
         if ctx.is_system_mode:
             sysctl_snap = ctx.system.apply_sysctl(options.enable_ipv6)
             sysctl_applied = True
+
+            def _undo_sysctl() -> None:
+                ctx.system.restore_sysctl(sysctl_snap)
+                if sysctl_snap.get("existed"):
+                    ctx.system.restore_selinux_context(
+                        ctx.system.paths.sysctl_conf_path,
+                        recursive=False,
+                        system_mode=(ctx.is_system_mode and not ctx.dry_run),
+                        stderr=ctx.stderr,
+                    )
+
             undo_stack.record(
                 "sysctl",
                 f"Restore sysctl configuration ({ctx.system.paths.sysctl_conf_path})",
-                lambda: ctx.system.restore_sysctl(sysctl_snap),
+                _undo_sysctl,
+            )
+            ctx.system.restore_selinux_context(
+                ctx.system.paths.sysctl_conf_path,
+                recursive=False,
+                system_mode=(ctx.is_system_mode and not ctx.dry_run),
+                stderr=ctx.stderr,
             )
         else:
             undo_stack.record_not_touched(
@@ -1929,6 +2079,7 @@ def execute_init(
                 fw_snap_dir,
                 register_undo=undo_stack.push,
                 stderr=ctx.stderr,
+                system_mode=(ctx.is_system_mode and not ctx.dry_run),
             )
             if fw_action.reversible:
                 firewall_applied = True
@@ -2278,8 +2429,13 @@ def preflight_peer_add(ctx: ExecutionContext, options: PeerAddOptions) -> PeerAd
                     "Package installation is disabled in --output-only / non-system --config-dir mode."
                 )
 
+    os_id, os_version, os_supported = ctx.system.detect_os()
+
     env = PreflightResult(
         is_root=ctx.system.is_root(),
+        os_id=os_id,
+        os_version=os_version,
+        os_supported=os_supported,
         wg_installed=wg_installed,
         qrencode_installed=qrencode_installed,
         missing_packages=missing_packages,
@@ -2356,14 +2512,14 @@ def build_peer_add_plan(
 
     steps: list[PlanStep] = []
     if preflight.env.missing_packages and ctx.is_system_mode and options.auto_install_deps:
+        eff_os_id = preflight.env.os_id or ctx.system.detect_os()[0]
         steps.append(
             PlanStep(
                 step_id="install_deps",
                 description=f"Install missing packages: {', '.join(preflight.env.missing_packages)}",
-                commands=[
-                    "apt-get update -qq",
-                    f"apt-get install -y -qq {' '.join(preflight.env.missing_packages)}",
-                ],
+                commands=_format_install_packages_commands(
+                    eff_os_id, preflight.env.missing_packages
+                ),
                 dry_run_note=(
                     f"install {', '.join(preflight.env.missing_packages)}" if ctx.dry_run else None
                 ),
@@ -2644,6 +2800,13 @@ def execute_peer_add(
 
         def _undo_peer_add() -> None:
             restore_config_snapshot(tx_snapshot_dir, ctx.config_dir, ctx.interface_name)
+            _restore_wireguard_selinux_context(
+                ctx,
+                include_config_dir=True,
+                include_config_file=True,
+                include_clients_dir=True,
+                extra_files=[ctx.client_config_path(preflight.peer_name)],
+            )
             if preflight.output_target is not None and output_touched:
                 _restore_external_file(
                     preflight.output_target,
@@ -2696,6 +2859,14 @@ def execute_peer_add(
                 check_managed_dir=False,
             )
             output_touched = True
+
+        _restore_wireguard_selinux_context(
+            ctx,
+            include_config_dir=True,
+            include_config_file=True,
+            include_clients_dir=(stored_client_path is not None),
+            extra_files=([stored_client_path] if stored_client_path is not None else ()),
+        )
 
         if ctx.is_system_mode and preflight.env.interface_active:
             _sync_live_interface(ctx, server_text)
@@ -3038,6 +3209,13 @@ def execute_peer_remove(
 
         def _undo_peer_remove() -> None:
             restore_config_snapshot(tx_snapshot_dir, ctx.config_dir, ctx.interface_name)
+            _restore_wireguard_selinux_context(
+                ctx,
+                include_config_dir=True,
+                include_config_file=True,
+                include_clients_dir=True,
+                extra_files=[preflight.client_config_path],
+            )
             if syncconf_applied:
                 restored_text = read_secure_file(ctx.config_path)
                 _sync_live_interface(ctx, restored_text)
@@ -3060,6 +3238,13 @@ def execute_peer_remove(
         if preflight.client_config_exists:
             if _safe_unlink_regular(preflight.client_config_path):
                 removed_client_path = preflight.client_config_path
+
+        _restore_wireguard_selinux_context(
+            ctx,
+            include_config_dir=True,
+            include_config_file=True,
+            include_clients_dir=False,
+        )
 
         if ctx.is_system_mode and preflight.env.interface_active:
             _sync_live_interface(ctx, updated_text)

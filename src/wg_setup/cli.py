@@ -357,7 +357,7 @@ def _create_parsers(
         "--auto-install-deps",
         action="store_true",
         default=False,
-        help="Automatically install missing system packages via apt-get (system mode only).",
+        help="Automatically install missing system packages via apt-get/dnf (system mode only).",
     )
     init_parser.add_argument(
         "--force",
@@ -440,7 +440,7 @@ def _create_parsers(
         "--auto-install-deps",
         action="store_true",
         default=False,
-        help="Automatically install missing system packages via apt-get (system mode only).",
+        help="Automatically install missing system packages via apt-get/dnf (system mode only).",
     )
     peer_add_parser.add_argument(
         "--force",
@@ -520,7 +520,7 @@ def _create_parsers(
         "--auto-install-deps",
         action="store_true",
         default=False,
-        help="Automatically install missing qrencode via apt-get (system mode only).",
+        help="Automatically install missing qrencode via apt-get/dnf (system mode only).",
     )
 
     return root_parser, peer_parser
