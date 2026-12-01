@@ -171,9 +171,22 @@ class TestExitCodesExceptionsAndEnums(unittest.TestCase):
 
         self.assertEqual(FirewallBackend.NONE, "none")
         self.assertEqual(FirewallBackend.UFW, "ufw")
+        self.assertEqual(FirewallBackend.FIREWALLD, "firewalld")
         self.assertEqual(FirewallBackend.NFTABLES, "nftables")
         self.assertEqual(FirewallBackend.IPTABLES, "iptables")
+        self.assertEqual(str(FirewallBackend.FIREWALLD), "firewalld")
+        self.assertEqual(f"{FirewallBackend.FIREWALLD}", "firewalld")
         self.assertEqual(f"{FirewallBackend.NFTABLES}", "nftables")
+        self.assertEqual(
+            list(FirewallBackend),
+            [
+                FirewallBackend.NONE,
+                FirewallBackend.UFW,
+                FirewallBackend.FIREWALLD,
+                FirewallBackend.NFTABLES,
+                FirewallBackend.IPTABLES,
+            ],
+        )
 
         self.assertEqual(UndoStatus.ROLLED_BACK, "ROLLED BACK")
         self.assertEqual(UndoStatus.NOT_TOUCHED, "NOT TOUCHED")
@@ -211,6 +224,7 @@ class TestDataclassModels(unittest.TestCase):
         self.assertEqual(p2.warnings, [])
         self.assertEqual(p2.ssh_detection.ports, [])
         self.assertEqual(p2.firewall_backend, FirewallBackend.NONE)
+        self.assertFalse(p2.has_firewalld)
 
         plan1 = ExecutionPlan(action="init")
         plan2 = ExecutionPlan(action="peer add")

@@ -107,6 +107,7 @@ class FirewallBackend(_StrEnum):
 
     NONE = "none"
     UFW = "ufw"
+    FIREWALLD = "firewalld"
     NFTABLES = "nftables"
     IPTABLES = "iptables"
 
@@ -260,6 +261,7 @@ class PreflightResult:
     has_nft: bool = False
     has_iptables: bool = False
     has_ip6tables: bool = False
+    has_firewalld: bool = False
     ssh_detection: SSHDetectionResult = field(default_factory=SSHDetectionResult)
     existing_routes: list[str] = field(default_factory=list)
     output_only: bool = False

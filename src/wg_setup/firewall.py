@@ -35,7 +35,7 @@ from .models import (
     validate_nic_name,
     validate_port,
 )
-from .system import CommandResult, SystemAdapter
+from .system import CommandResult, SystemAdapter, SystemPaths
 
 __all__ = [
     "FirewallState",
@@ -68,6 +68,8 @@ _UFW_VERSION_RE = re.compile(r"\bufw\s+([0-9]+(?:\.[0-9]+)+)", re.IGNORECASE)
 _UFW_MIN_VERSION = (0, 36)
 _NFT_ALLOWED_FAMILIES = frozenset({"inet", "ip", "ip6"})
 _NFT_ALLOWED_HOOKS = frozenset({"input", "forward"})
+_FIREWALLD_ZONE_NAME_RE = re.compile(r"[a-zA-Z0-9][a-zA-Z0-9_.-]{0,63}", re.ASCII)
+_VALID_OS_FAMILIES = frozenset({"debian", "rhel", "unknown"})
 
 
 @dataclass
@@ -85,6 +87,10 @@ class FirewallState:
     nft_service_enabled: bool = False
     ufw_version: tuple[int, ...] | None = None
     warnings: list[str] = field(default_factory=list)
+    has_firewalld: bool = False
+    firewalld_active: bool = False
+    firewalld_default_zone: str | None = None
+    firewalld_active_zones: dict[str, list[str]] = field(default_factory=dict)
 
 
 @dataclass
@@ -102,6 +108,7 @@ class FirewallPlan:
     commands_preview: list[str] = field(default_factory=list)
     warnings: list[str] = field(default_factory=list)
     ufw_version: tuple[int, ...] | None = None
+    os_family: str | None = None
 
 
 @dataclass(frozen=True)
@@ -166,6 +173,115 @@ def _ensure_ufw_supported_version(version: tuple[int, ...] | None) -> None:
         )
 
 
+def _sanitize_ascii_text(text: str) -> str:
+    """Normalize text to printable 7-bit ASCII without control characters."""
+    chunks: list[str] = []
+    for ch in text:
+        code = ord(ch)
+        if ch in ("\r", "\n", "\t"):
+            chunks.append(" ")
+        elif 0x20 <= code < 0x7F:
+            chunks.append(ch)
+        else:
+            chunks.append("?")
+    return " ".join("".join(chunks).split())
+
+
+def _normalize_os_family(os_family: str) -> str:
+    """Validate and normalize OS family string to 'debian', 'rhel', or 'unknown'."""
+    if not isinstance(os_family, str) or _has_control_char(os_family):
+        raise ValidationError(
+            "Invalid OS family: expected 'debian', 'rhel', or 'unknown'."
+        )
+    normalized = os_family.strip().lower()
+    if normalized not in _VALID_OS_FAMILIES:
+        raise ValidationError(
+            "Invalid OS family: expected 'debian', 'rhel', or 'unknown'."
+        )
+    return normalized
+
+
+def _resolve_plan_os_family(plan: FirewallPlan, system: SystemAdapter) -> str:
+    """Resolve effective OS family from FirewallPlan override or SystemAdapter detection."""
+    if plan.os_family is not None:
+        return _normalize_os_family(plan.os_family)
+    detected = _normalize_os_family(system.get_os_family())
+    return detected if detected != "unknown" else "debian"
+
+
+def _validate_firewalld_zone_name(token: str) -> str | None:
+    """Validate a firewalld zone token against ASCII length and character rules."""
+    if not isinstance(token, str) or not token or _has_control_char(token):
+        return None
+    if _FIREWALLD_ZONE_NAME_RE.fullmatch(token) is None:
+        return None
+    return token
+
+
+def _parse_firewalld_default_zone(stdout: str) -> str | None:
+    """Parse 'firewall-cmd --get-default-zone' output into a validated zone name."""
+    non_empty_lines = [line.strip() for line in stdout.splitlines() if line.strip()]
+    if len(non_empty_lines) != 1:
+        return None
+    token = non_empty_lines[0]
+    if len(token.split()) != 1:
+        return None
+    return _validate_firewalld_zone_name(token)
+
+
+def _parse_firewalld_active_zones(stdout: str) -> dict[str, list[str]]:
+    """Parse 'firewall-cmd --get-active-zones' output into {zone: [interfaces]}."""
+    zones: dict[str, list[str]] = {}
+    current_zone: str | None = None
+
+    for raw_line in stdout.splitlines():
+        if _has_control_char(raw_line):
+            if raw_line and not raw_line[0].isspace():
+                current_zone = None
+            continue
+        if not raw_line or not raw_line.strip():
+            continue
+
+        if not raw_line[0].isspace():
+            tokens = raw_line.strip().split()
+            if len(tokens) == 1 or (len(tokens) == 2 and tokens[1] == "(default)"):
+                zone_name = _validate_firewalld_zone_name(tokens[0])
+            else:
+                zone_name = None
+            current_zone = zone_name
+            if current_zone is not None:
+                zones.setdefault(current_zone, [])
+            continue
+
+        if current_zone is None:
+            continue
+
+        stripped = raw_line.strip()
+        if stripped.startswith("interfaces:"):
+            iface_str = stripped[len("interfaces:"):].strip()
+            existing = zones[current_zone]
+            for nic_tok in iface_str.split():
+                try:
+                    valid_nic = validate_nic_name(nic_tok)
+                except ValidationError:
+                    continue
+                if valid_nic not in existing:
+                    existing.append(valid_nic)
+        elif stripped.startswith("sources:"):
+            zones.setdefault(current_zone, [])
+
+    return zones
+
+
+def _is_existing_system_regular_file(path: Path) -> bool:
+    """Return True if path exists and is a regular file via lstat (rejecting symlinks)."""
+    try:
+        lst = os.lstat(path)
+    except OSError:
+        return False
+    return stat.S_ISREG(lst.st_mode)
+
+
 def _check_iptables_active(
     system: SystemAdapter,
     binary: str,
@@ -190,6 +306,7 @@ def detect_firewall_state(system: SystemAdapter) -> FirewallState:
 
     warnings: list[str] = []
     has_ufw = system.command_exists("ufw")
+    has_firewalld = system.command_exists("firewall-cmd")
     has_nft = system.command_exists("nft")
     has_iptables = system.command_exists("iptables")
     has_ip6tables = system.command_exists("ip6tables")
@@ -218,10 +335,65 @@ def detect_firewall_state(system: SystemAdapter) -> FirewallState:
                 if ufw_version is None:
                     warnings.append("Unable to parse 'ufw --version' output.")
 
+    firewalld_active = False
+    firewalld_default_zone: str | None = None
+    firewalld_active_zones: dict[str, list[str]] = {}
+    if has_firewalld:
+        fwd_res = _run_probe(system, ["firewall-cmd", "--state"], warnings)
+        if fwd_res is not None:
+            if fwd_res.returncode == 0 and fwd_res.stdout.strip().lower() == "running":
+                firewalld_active = True
+            else:
+                combined = f"{fwd_res.stdout}\n{fwd_res.stderr}"
+                if fwd_res.returncode not in (0, 252) and "not running" not in combined.lower():
+                    warnings.append(
+                        "Firewall probe 'firewall-cmd --state' exited with status "
+                        f"{fwd_res.returncode}."
+                    )
+
+        if firewalld_active:
+            def_zone_res = _run_probe(
+                system,
+                ["firewall-cmd", "--get-default-zone"],
+                warnings,
+            )
+            if def_zone_res is not None:
+                if def_zone_res.returncode != 0:
+                    warnings.append(
+                        "Firewall probe 'firewall-cmd --get-default-zone' exited with status "
+                        f"{def_zone_res.returncode}."
+                    )
+                else:
+                    firewalld_default_zone = _parse_firewalld_default_zone(def_zone_res.stdout)
+                    if firewalld_default_zone is None:
+                        warnings.append(
+                            "Unable to parse 'firewall-cmd --get-default-zone' output."
+                        )
+
+            active_zones_res = _run_probe(
+                system,
+                ["firewall-cmd", "--get-active-zones"],
+                warnings,
+            )
+            if active_zones_res is not None:
+                if active_zones_res.returncode != 0:
+                    warnings.append(
+                        "Firewall probe 'firewall-cmd --get-active-zones' exited with status "
+                        f"{active_zones_res.returncode}."
+                    )
+                else:
+                    firewalld_active_zones = _parse_firewalld_active_zones(
+                        active_zones_res.stdout
+                    )
+                    if active_zones_res.stdout.strip() and not firewalld_active_zones:
+                        warnings.append(
+                            "Unable to parse 'firewall-cmd --get-active-zones' output."
+                        )
+
     nft_service_active = False
     nft_service_enabled = False
     nft_ruleset_active = False
-    if has_nft:
+    if has_nft and not firewalld_active:
         svc_active_res = _run_probe(
             system,
             ["systemctl", "is-active", "--quiet", "nftables"],
@@ -240,16 +412,18 @@ def detect_firewall_state(system: SystemAdapter) -> FirewallState:
                 else:
                     nft_ruleset_active = _NFT_CHAIN_OR_POLICY_RE.search(nft_res.stdout) is not None
 
-    nft_active = nft_service_active or nft_ruleset_active
+    nft_active = (not firewalld_active) and (nft_service_active or nft_ruleset_active)
 
     iptables_active = False
-    if not ufw_active and not nft_active and has_iptables:
+    if not ufw_active and not firewalld_active and not nft_active and has_iptables:
         iptables_active = _check_iptables_active(system, "iptables", warnings)
         if not iptables_active and ipv6_kernel_available and has_ip6tables:
             iptables_active = _check_iptables_active(system, "ip6tables", warnings)
 
     if ufw_active:
         active_backend = FirewallBackend.UFW
+    elif firewalld_active:
+        active_backend = FirewallBackend.FIREWALLD
     elif nft_active:
         active_backend = FirewallBackend.NFTABLES
     elif iptables_active:
@@ -269,6 +443,10 @@ def detect_firewall_state(system: SystemAdapter) -> FirewallState:
         nft_service_enabled=nft_service_enabled,
         ufw_version=ufw_version,
         warnings=warnings,
+        has_firewalld=has_firewalld,
+        firewalld_active=firewalld_active,
+        firewalld_default_zone=firewalld_default_zone,
+        firewalld_active_zones=firewalld_active_zones,
     )
 
 
@@ -287,14 +465,14 @@ def select_nat_tool(
 
     iptables_ready = has_iptables and (not ipv6_enabled or has_ip6tables)
 
-    if target_backend == FirewallBackend.NFTABLES:
+    if target_backend in (FirewallBackend.NFTABLES, FirewallBackend.FIREWALLD):
         if has_nft:
             return ("nft", [])
         if iptables_ready:
             return (
                 "iptables",
                 [
-                    "Target firewall is nftables, but 'nft' was not found; "
+                    f"Target firewall is {target_backend.value}, but 'nft' was not found; "
                     "falling back to 'iptables' NAT rules."
                 ],
             )
@@ -361,7 +539,10 @@ def build_nat_rules(
 
     post_up = []
     post_down = []
-    include_forward = target_backend != FirewallBackend.UFW
+    include_forward = target_backend not in (
+        FirewallBackend.UFW,
+        FirewallBackend.FIREWALLD,
+    )
 
     family_specs: list[tuple[str, str]] = [("iptables", str(net4))]
     if net6 is not None:
@@ -812,8 +993,53 @@ def _parse_nft_hook_chains(
 def _write_warn(stderr: TextIO | None, message: str) -> None:
     """Write a 7-bit ASCII [WARN] line to target stderr stream."""
     target = stderr if stderr is not None else sys.stderr
-    target.write(f"[WARN] {message}\n")
+    target.write(f"[WARN] {_sanitize_ascii_text(message)}\n")
     target.flush()
+
+
+def _save_rhel_iptables_init(
+    system: SystemAdapter,
+    init_path: Path,
+    label: str,
+    stderr: TextIO,
+    *,
+    during_rollback: bool,
+) -> bool:
+    """Run an existing RHEL iptables/ip6tables init 'save' script, warning on absence/failure."""
+    safe_path = _sanitize_ascii_text(str(init_path))
+    if not _is_existing_system_regular_file(init_path):
+        if during_rollback:
+            _write_warn(
+                stderr,
+                f"RHEL persistence script '{safe_path}' not found during rollback; "
+                f"live {label} rules were restored, but saved rules on disk may be stale.",
+            )
+        else:
+            _write_warn(
+                stderr,
+                f"RHEL persistence script '{safe_path}' not found; {label} rules are active "
+                "in memory only and may not persist across reboot.",
+            )
+        return False
+
+    try:
+        system.runner.run([str(init_path), "save"], check=True, env=_LC_ALL_C)
+        return True
+    except (WgEnvironmentError, ExecutionError) as exc:
+        safe_exc = _sanitize_ascii_text(str(exc))
+        if during_rollback:
+            _write_warn(
+                stderr,
+                f"{safe_path} save failed during rollback ({safe_exc}); live {label} "
+                "rules were restored, but saved rules on disk may be stale.",
+            )
+        else:
+            _write_warn(
+                stderr,
+                f"{safe_path} save failed ({safe_exc}); {label} rules are active in "
+                "memory only and may not persist across reboot.",
+            )
+        return False
 
 
 class FirewallManager:
@@ -828,10 +1054,16 @@ class FirewallManager:
         ext_nic: str,
         ipv6_enabled: bool = False,
         enable_firewall: bool = False,
+        os_family: str = "debian",
+        *,
+        paths: SystemPaths | None = None,
     ) -> FirewallPlan:
         """Build a FirewallPlan and enforce SSH lockout safety checks."""
         if not isinstance(state, FirewallState):
             raise ValidationError("Invalid FirewallState object.")
+        norm_os_family = _normalize_os_family(os_family)
+        if paths is not None and not isinstance(paths, SystemPaths):
+            raise ValidationError("Invalid SystemPaths object.")
 
         valid_iface = validate_interface_name(iface)
         valid_nic = validate_nic_name(ext_nic)
@@ -856,18 +1088,34 @@ class FirewallManager:
                     ipv6_enabled=ipv6_enabled,
                     commands_preview=[],
                     warnings=warnings,
+                    os_family=norm_os_family,
                 )
 
             enabling_from_inactive = True
-            if state.has_ufw:
-                target_backend = FirewallBackend.UFW
-            elif state.has_nft:
-                target_backend = FirewallBackend.NFTABLES
-            elif state.has_iptables:
-                target_backend = FirewallBackend.IPTABLES
+            if norm_os_family == "rhel":
+                candidates = (
+                    (state.has_firewalld, FirewallBackend.FIREWALLD),
+                    (state.has_ufw, FirewallBackend.UFW),
+                    (state.has_nft, FirewallBackend.NFTABLES),
+                    (state.has_iptables, FirewallBackend.IPTABLES),
+                )
             else:
+                candidates = (
+                    (state.has_ufw, FirewallBackend.UFW),
+                    (state.has_firewalld, FirewallBackend.FIREWALLD),
+                    (state.has_nft, FirewallBackend.NFTABLES),
+                    (state.has_iptables, FirewallBackend.IPTABLES),
+                )
+
+            target_backend: FirewallBackend | None = None
+            for available, backend in candidates:
+                if available:
+                    target_backend = backend
+                    break
+            if target_backend is None:
                 raise WgEnvironmentError(
-                    "Cannot enable firewall: none of 'ufw', 'nft', or 'iptables' is installed."
+                    "Cannot enable firewall: none of 'ufw', 'firewalld', 'nft', or "
+                    "'iptables' is installed."
                 )
         else:
             target_backend = state.active_backend
@@ -895,6 +1143,10 @@ class FirewallManager:
             iface=valid_iface,
             ext_nic=valid_nic,
             state=state,
+            os_family=norm_os_family,
+            ipv6_enabled=ipv6_enabled,
+            paths=paths,
+            warnings_out=warnings,
         )
 
         return FirewallPlan(
@@ -909,6 +1161,7 @@ class FirewallManager:
             commands_preview=preview,
             warnings=warnings,
             ufw_version=state.ufw_version if target_backend == FirewallBackend.UFW else None,
+            os_family=norm_os_family,
         )
 
     @staticmethod
@@ -921,8 +1174,16 @@ class FirewallManager:
         iface: str,
         ext_nic: str,
         state: FirewallState,
+        os_family: str = "debian",
+        ipv6_enabled: bool = False,
+        paths: SystemPaths | None = None,
+        warnings_out: list[str] | None = None,
     ) -> list[str]:
         """Generate human-readable 7-bit ASCII preview lines for planned firewall operations."""
+        norm_os_family = _normalize_os_family(os_family)
+        if paths is not None and not isinstance(paths, SystemPaths):
+            raise ValidationError("Invalid SystemPaths object.")
+        resolved_paths = paths if paths is not None else SystemPaths()
         preview: list[str] = []
 
         if target_backend == FirewallBackend.UFW:
@@ -940,10 +1201,68 @@ class FirewallManager:
                 preview.append("ufw --force enable")
             return preview
 
+        if target_backend == FirewallBackend.FIREWALLD:
+            cmd_prefix = (
+                "firewall-offline-cmd"
+                if enabling_from_inactive
+                else "firewall-cmd --permanent"
+            )
+            target_zones: list[str] = []
+            for zone_name in state.firewalld_active_zones:
+                if zone_name not in target_zones:
+                    target_zones.append(zone_name)
+            if (
+                state.firewalld_default_zone is not None
+                and state.firewalld_default_zone not in target_zones
+            ):
+                target_zones.append(state.firewalld_default_zone)
+            if not target_zones:
+                target_zones = ["<target_zone>"]
+
+            egress_zone: str | None = None
+            for zone_name, nics in state.firewalld_active_zones.items():
+                if ext_nic in nics:
+                    egress_zone = zone_name
+                    break
+            if egress_zone is None:
+                egress_zone = state.firewalld_default_zone or "<egress_zone>"
+
+            for zone_name in target_zones:
+                for port in ssh_ports:
+                    preview.append(
+                        f'{cmd_prefix} --zone={zone_name} --add-rich-rule='
+                        f'\'rule priority="-32768" port port="{port}" protocol="tcp" accept\''
+                    )
+                preview.append(
+                    f"{cmd_prefix} --zone={zone_name} --add-port={wg_port}/udp"
+                )
+
+            preview.append(f"{cmd_prefix} --new-zone=<iface_zone>")
+            preview.append(f"{cmd_prefix} --zone=<iface_zone> --add-interface={iface}")
+            preview.append(f"{cmd_prefix} --new-policy=<fwd_policy>")
+            preview.append(
+                f"{cmd_prefix} --policy=<fwd_policy> --add-ingress-zone=<iface_zone>"
+            )
+            preview.append(
+                f"{cmd_prefix} --policy=<fwd_policy> --add-egress-zone={egress_zone}"
+            )
+            preview.append(f"{cmd_prefix} --policy=<fwd_policy> --set-target=ACCEPT")
+
+            if enabling_from_inactive:
+                preview.append("systemctl enable --now firewalld")
+            else:
+                preview.append("firewall-cmd --reload")
+            return preview
+
         if target_backend == FirewallBackend.NFTABLES:
+            conf_path = (
+                resolved_paths.nftables_sysconfig_conf
+                if norm_os_family == "rhel"
+                else resolved_paths.nftables_conf
+            )
             if enabling_from_inactive:
                 preview.append("nft -c -f <temp_nftables_conf>")
-                preview.append("Write /etc/nftables.conf (table inet wg_setup_filter)")
+                preview.append(f"Write {conf_path} (table inet wg_setup_filter)")
                 preview.append("systemctl enable --now nftables")
             else:
                 port_set = _format_nft_port_set(ssh_ports)
@@ -963,7 +1282,9 @@ class FirewallManager:
                     "ct state established,related accept"
                 )
                 if state.nft_service_enabled:
-                    preview.append("nft -c -f <temp_nftables_conf> && update /etc/nftables.conf")
+                    preview.append(
+                        f"nft -c -f <temp_nftables_conf> && update {conf_path}"
+                    )
             return preview
 
         if target_backend == FirewallBackend.IPTABLES:
@@ -991,7 +1312,37 @@ class FirewallManager:
                 if enabling_from_inactive:
                     preview.append(f"{binary} -P INPUT DROP")
                     preview.append(f"{binary} -P FORWARD DROP")
-            preview.append("netfilter-persistent save")
+
+            if norm_os_family == "rhel":
+                need_ip6_save = (
+                    ipv6_enabled
+                    and state.ipv6_kernel_available
+                    and state.has_ip6tables
+                )
+                if paths is None:
+                    preview.append(f"{resolved_paths.iptables_init} save")
+                    if need_ip6_save:
+                        preview.append(f"{resolved_paths.ip6tables_init} save")
+                else:
+                    if _is_existing_system_regular_file(paths.iptables_init):
+                        preview.append(f"{paths.iptables_init} save")
+                    elif warnings_out is not None:
+                        safe_v4 = _sanitize_ascii_text(str(paths.iptables_init))
+                        warnings_out.append(
+                            f"RHEL persistence script '{safe_v4}' not found; iptables rules "
+                            "will be active in memory only and may not persist across reboot."
+                        )
+                    if need_ip6_save:
+                        if _is_existing_system_regular_file(paths.ip6tables_init):
+                            preview.append(f"{paths.ip6tables_init} save")
+                        elif warnings_out is not None:
+                            safe_v6 = _sanitize_ascii_text(str(paths.ip6tables_init))
+                            warnings_out.append(
+                                f"RHEL persistence script '{safe_v6}' not found; ip6tables rules "
+                                "will be active in memory only and may not persist across reboot."
+                            )
+            else:
+                preview.append("netfilter-persistent save")
             return preview
 
         return preview
@@ -1004,17 +1355,22 @@ class FirewallManager:
         *,
         register_undo: Callable[[UndoAction], None] | None = None,
         stderr: TextIO | None = None,
+        system_mode: bool = True,
     ) -> UndoAction:
         """Snapshot host firewall state, apply rules, and register or self-run rollback."""
         if not isinstance(system, SystemAdapter):
             raise ValidationError("Invalid SystemAdapter instance.")
         if not isinstance(plan, FirewallPlan):
             raise ValidationError("Invalid FirewallPlan object.")
+        if not isinstance(system_mode, bool):
+            raise ValidationError("Invalid system_mode flag: expected a boolean.")
 
         valid_iface = validate_interface_name(plan.iface)
         valid_nic = validate_nic_name(plan.ext_nic)
         valid_wg_port = validate_port(plan.wg_port, "WireGuard port")
         sorted_ssh = _normalize_ssh_ports(plan.ssh_ports)
+        if plan.os_family is not None:
+            _normalize_os_family(plan.os_family)
 
         if not plan.modify_firewall:
             return UndoAction(
@@ -1032,6 +1388,12 @@ class FirewallManager:
                 "Refusing to modify firewall without at least one protected SSH port."
             )
 
+        if plan.target_backend == FirewallBackend.FIREWALLD:
+            raise ExecutionError(
+                "firewalld rule application and rollback are not implemented yet (scheduled for M16b)."
+            )
+
+        os_family = _resolve_plan_os_family(plan, system)
         snap_root = ensure_secure_dir(snapshot_dir, mode=0o700)
         target_stderr = stderr if stderr is not None else sys.stderr
 
@@ -1058,6 +1420,8 @@ class FirewallManager:
                 ext_nic=valid_nic,
                 register_undo=register_undo,
                 stderr=target_stderr,
+                os_family=os_family,
+                system_mode=system_mode,
             )
 
         if plan.target_backend == FirewallBackend.IPTABLES:
@@ -1071,6 +1435,7 @@ class FirewallManager:
                 ext_nic=valid_nic,
                 register_undo=register_undo,
                 stderr=target_stderr,
+                os_family=os_family,
             )
 
         raise ValidationError(f"Unsupported firewall backend: {plan.target_backend}")
@@ -1251,9 +1616,16 @@ class FirewallManager:
         ext_nic: str,
         register_undo: Callable[[UndoAction], None] | None,
         stderr: TextIO,
+        os_family: str,
+        system_mode: bool,
     ) -> UndoAction:
+        conf_path = (
+            system.paths.nftables_sysconfig_conf
+            if os_family == "rhel"
+            else system.paths.nftables_conf
+        )
         conf_snap, _ = _snapshot_system_file(
-            system.paths.nftables_conf,
+            conf_path,
             snap_root,
             "nftables.conf",
             default_mode=0o644,
@@ -1282,9 +1654,15 @@ class FirewallManager:
                 except BaseException as exc:
                     errors.append(str(exc))
 
-            # Step 2: Restore /etc/nftables.conf or unlink if it did not previously exist.
+            # Step 2: Restore nftables conf or unlink if it did not previously exist.
             try:
                 _restore_system_file(conf_snap)
+                if conf_snap.existed:
+                    system.restore_selinux_context(
+                        conf_path,
+                        system_mode=system_mode,
+                        stderr=stderr,
+                    )
             except BaseException as exc:
                 errors.append(str(exc))
 
@@ -1337,9 +1715,14 @@ class FirewallManager:
                         env=_LC_ALL_C,
                     )
                 _atomic_replace_system_file(
-                    system.paths.nftables_conf,
+                    conf_path,
                     conf_text,
                     mode=conf_snap.mode,
+                )
+                system.restore_selinux_context(
+                    conf_path,
+                    system_mode=system_mode,
+                    stderr=stderr,
                 )
                 system.runner.run(
                     ["systemctl", "enable", "--now", "nftables"],
@@ -1483,15 +1866,20 @@ class FirewallManager:
                         env=_LC_ALL_C,
                     )
                 _atomic_replace_system_file(
-                    system.paths.nftables_conf,
+                    conf_path,
                     persist_text,
                     mode=conf_snap.mode,
+                )
+                system.restore_selinux_context(
+                    conf_path,
+                    system_mode=system_mode,
+                    stderr=stderr,
                 )
             else:
                 _write_warn(
                     stderr,
                     "nftables.service is not enabled; updated runtime ruleset without "
-                    "modifying /etc/nftables.conf.",
+                    f"modifying {conf_path}.",
                 )
 
         return FirewallManager._execute_with_undo_policy(
@@ -1513,6 +1901,7 @@ class FirewallManager:
         ext_nic: str,
         register_undo: Callable[[UndoAction], None] | None,
         stderr: TextIO,
+        os_family: str,
     ) -> UndoAction:
         default_empty_filter = (
             "*filter\n:INPUT ACCEPT [0:0]\n:FORWARD ACCEPT [0:0]\n:OUTPUT ACCEPT [0:0]\nCOMMIT\n"
@@ -1543,6 +1932,7 @@ class FirewallManager:
             )
 
         persisted_rules = False
+        persisted_init_scripts: list[tuple[Path, str]] = []
 
         def _rollback() -> None:
             errors: list[str] = []
@@ -1569,7 +1959,16 @@ class FirewallManager:
                 except BaseException as exc:
                     errors.append(str(exc))
 
-            if persisted_rules and system.command_exists("netfilter-persistent"):
+            if os_family == "rhel":
+                for init_path, label in persisted_init_scripts:
+                    _save_rhel_iptables_init(
+                        system,
+                        init_path,
+                        label,
+                        stderr,
+                        during_rollback=True,
+                    )
+            elif persisted_rules and system.command_exists("netfilter-persistent"):
                 try:
                     system.runner.run(
                         ["netfilter-persistent", "save"],
@@ -1716,7 +2115,22 @@ class FirewallManager:
                         env=_LC_ALL_C,
                     )
 
-            if system.command_exists("netfilter-persistent"):
+            if os_family == "rhel":
+                init_targets: list[tuple[Path, str]] = [
+                    (system.paths.iptables_init, "iptables")
+                ]
+                if use_ip6 and plan.ipv6_enabled:
+                    init_targets.append((system.paths.ip6tables_init, "ip6tables"))
+                for init_path, label in init_targets:
+                    if _save_rhel_iptables_init(
+                        system,
+                        init_path,
+                        label,
+                        stderr,
+                        during_rollback=False,
+                    ):
+                        persisted_init_scripts.append((init_path, label))
+            elif system.command_exists("netfilter-persistent"):
                 try:
                     system.runner.run(
                         ["netfilter-persistent", "save"],

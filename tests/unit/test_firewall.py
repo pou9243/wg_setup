@@ -151,9 +151,17 @@ def _make_system(
     runner: MockRunner,
     *,
     ipv6_available: bool = True,
+    os_id: str | None = None,
+    os_version: str = "9",
 ) -> SystemAdapter:
-    """Create an isolated SystemAdapter rooted under root with optional kernel IPv6."""
+    """Create an isolated SystemAdapter rooted under root with optional kernel IPv6 and OS."""
     paths = SystemPaths.under_root(root)
+    if os_id is not None:
+        paths.os_release.parent.mkdir(parents=True, exist_ok=True)
+        paths.os_release.write_text(
+            f'ID={os_id}\nVERSION_ID="{os_version}"\n',
+            encoding="utf-8",
+        )
     proc_disable = paths.ipv6_disable_proc
     proc_disable.parent.mkdir(parents=True, exist_ok=True)
     proc_disable.write_text("0\n" if ipv6_available else "1\n", encoding="utf-8")
@@ -1755,6 +1763,857 @@ class TestSafetyBoundariesAndPartialRollback(unittest.TestCase):
             self.assertEqual(ctx_rb.exception.exit_code, ExitCode.ROLLBACK_FAILED)
             self.assertTrue(secret_target.exists())
             self.assertTrue(system4.paths.ufw_user6_rules.is_symlink())
+
+
+class TestFirewalldDetectionNatAndPlanning(unittest.TestCase):
+    def test_firewalld_priority_zone_metadata_and_nft_iptables_suppression(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            # 1) UFW active + firewalld running -> UFW wins, nft/iptables probes suppressed.
+            runner_both = MockRunner(
+                which_map={
+                    "ufw": "/usr/sbin/ufw",
+                    "firewall-cmd": "/usr/bin/firewall-cmd",
+                    "nft": "/usr/sbin/nft",
+                    "iptables": "/usr/sbin/iptables",
+                },
+                responses={
+                    ("ufw", "status"): CommandResult(("ufw", "status"), 0, "Status: active\n", ""),
+                    ("ufw", "--version"): CommandResult(("ufw", "--version"), 0, "ufw 0.36.2\n", ""),
+                    ("firewall-cmd", "--state"): CommandResult(("firewall-cmd", "--state"), 0, "running\n", ""),
+                    ("firewall-cmd", "--get-default-zone"): CommandResult(
+                        ("firewall-cmd", "--get-default-zone"), 0, "public\n", ""
+                    ),
+                    ("firewall-cmd", "--get-active-zones"): CommandResult(
+                        ("firewall-cmd", "--get-active-zones"),
+                        0,
+                        "public (default)\n  interfaces: eth0 eth0 bad;nic\ntrusted\n  sources: 10.0.0.0/8\n",
+                        "",
+                    ),
+                },
+            )
+            state_both = detect_firewall_state(_make_system(root / "both", runner_both))
+            self.assertEqual(state_both.active_backend, FirewallBackend.UFW)
+            self.assertTrue(state_both.has_firewalld)
+            self.assertTrue(state_both.firewalld_active)
+            self.assertEqual(state_both.firewalld_default_zone, "public")
+            self.assertEqual(state_both.firewalld_active_zones, {"public": ["eth0"], "trusted": []})
+            self.assertFalse(
+                any(
+                    c.args[0] in ("nft", "iptables", "ip6tables") or c.args[:2] == ("systemctl", "is-active")
+                    for c in runner_both.calls
+                )
+            )
+
+            # 2) UFW inactive + firewalld running -> FIREWALLD wins over nft/iptables, probes suppressed.
+            runner_fwd = MockRunner(
+                which_map={
+                    "ufw": "/usr/sbin/ufw",
+                    "firewall-cmd": "/usr/bin/firewall-cmd",
+                    "nft": "/usr/sbin/nft",
+                    "iptables": "/usr/sbin/iptables",
+                    "ip6tables": "/usr/sbin/ip6tables",
+                },
+                responses={
+                    ("ufw", "status"): CommandResult(("ufw", "status"), 0, "Status: inactive\n", ""),
+                    ("ufw", "--version"): CommandResult(("ufw", "--version"), 0, "ufw 0.36.2\n", ""),
+                    ("firewall-cmd", "--state"): CommandResult(("firewall-cmd", "--state"), 0, "running\n", ""),
+                    ("firewall-cmd", "--get-default-zone"): CommandResult(
+                        ("firewall-cmd", "--get-default-zone"), 0, "\n  FedoraServer \n", ""
+                    ),
+                    ("firewall-cmd", "--get-active-zones"): CommandResult(
+                        ("firewall-cmd", "--get-active-zones"),
+                        0,
+                        "FedoraServer (default)\n  interfaces: ens3 eth0.10\ndmz\n  interfaces: eth1\n  sources: 192.168.10.0/24\n",
+                        "",
+                    ),
+                },
+            )
+            state_fwd = detect_firewall_state(_make_system(root / "fwd", runner_fwd, os_id="fedora", os_version="40"))
+            self.assertEqual(state_fwd.active_backend, FirewallBackend.FIREWALLD)
+            self.assertTrue(state_fwd.has_firewalld)
+            self.assertTrue(state_fwd.firewalld_active)
+            self.assertFalse(state_fwd.nft_service_active)
+            self.assertFalse(state_fwd.nft_service_enabled)
+            self.assertEqual(state_fwd.firewalld_default_zone, "FedoraServer")
+            self.assertEqual(
+                state_fwd.firewalld_active_zones,
+                {"FedoraServer": ["ens3", "eth0.10"], "dmz": ["eth1"]},
+            )
+            self.assertEqual(state_fwd.warnings, [])
+            for call in runner_fwd.calls:
+                self.assertEqual(call.env, {"LC_ALL": "C"})
+                self.assertFalse(call.check)
+            self.assertFalse(
+                any(
+                    c.args[0] in ("nft", "iptables", "ip6tables", "systemctl")
+                    for c in runner_fwd.calls
+                )
+            )
+
+            # 3) Empty --get-active-zones stdout is valid and produces {} without warning.
+            runner_fwd.set_response(
+                ("firewall-cmd", "--get-active-zones"),
+                CommandResult(("firewall-cmd", "--get-active-zones"), 0, "\n", ""),
+            )
+            state_empty_zones = detect_firewall_state(_make_system(root / "fwd_empty", runner_fwd))
+            self.assertEqual(state_empty_zones.active_backend, FirewallBackend.FIREWALLD)
+            self.assertEqual(state_empty_zones.firewalld_active_zones, {})
+            self.assertEqual(state_empty_zones.warnings, [])
+
+            # 4) Control-char zone header resets current_zone so subsequent interfaces do not leak.
+            runner_fwd.set_response(
+                ("firewall-cmd", "--get-active-zones"),
+                CommandResult(
+                    ("firewall-cmd", "--get-active-zones"),
+                    0,
+                    "public\n  interfaces: eth0\nbad\x07zone\n  interfaces: eth1\ndmz\n  interfaces: eth2\n",
+                    "",
+                ),
+            )
+            state_ctrl_zone = detect_firewall_state(_make_system(root / "fwd_ctrl", runner_fwd))
+            self.assertEqual(state_ctrl_zone.firewalld_active_zones, {"public": ["eth0"], "dmz": ["eth2"]})
+            self.assertNotIn("eth1", state_ctrl_zone.firewalld_active_zones["public"])
+
+            # 5) rc=0 with malformed non-empty --get-active-zones stdout emits warning.
+            runner_fwd.set_response(
+                ("firewall-cmd", "--get-active-zones"),
+                CommandResult(("firewall-cmd", "--get-active-zones"), 0, "No active zones.\n", ""),
+            )
+            state_malformed_zones = detect_firewall_state(_make_system(root / "fwd_malformed", runner_fwd))
+            self.assertEqual(state_malformed_zones.active_backend, FirewallBackend.FIREWALLD)
+            self.assertEqual(state_malformed_zones.firewalld_active_zones, {})
+            self.assertTrue(any("--get-active-zones" in w for w in state_malformed_zones.warnings))
+            self.assertTrue(all(w.isascii() for w in state_malformed_zones.warnings))
+
+    def test_firewalld_inactive_rc252_probe_errors_and_dry_run_delegation(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            # 1) rc=252 ("not running") -> silent fallthrough to NFTABLES.
+            runner_252 = MockRunner(
+                which_map={"firewall-cmd": "/usr/bin/firewall-cmd", "nft": "/usr/sbin/nft"},
+                responses={
+                    ("firewall-cmd", "--state"): CommandResult(("firewall-cmd", "--state"), 252, "", "not running\n"),
+                    ("systemctl", "is-active", "--quiet", "nftables"): CommandResult((), 0, "", ""),
+                    ("systemctl", "is-enabled", "--quiet", "nftables"): CommandResult((), 0, "enabled\n", ""),
+                },
+            )
+            state_252 = detect_firewall_state(_make_system(root / "rc252", runner_252))
+            self.assertEqual(state_252.active_backend, FirewallBackend.NFTABLES)
+            self.assertTrue(state_252.has_firewalld)
+            self.assertFalse(state_252.firewalld_active)
+            self.assertEqual(state_252.warnings, [])
+
+            # 2) rc=1 with "FirewallD is not running" -> silent fallthrough to IPTABLES.
+            runner_not_run = MockRunner(
+                which_map={"firewall-cmd": "/usr/bin/firewall-cmd", "iptables": "/usr/sbin/iptables"},
+                responses={
+                    ("firewall-cmd", "--state"): CommandResult(
+                        ("firewall-cmd", "--state"), 1, "", "FirewallD is not running\n"
+                    ),
+                    ("iptables", "-S"): CommandResult(("iptables", "-S"), 0, "-P INPUT DROP\n", ""),
+                },
+            )
+            state_not_run = detect_firewall_state(_make_system(root / "notrun", runner_not_run, ipv6_available=False))
+            self.assertEqual(state_not_run.active_backend, FirewallBackend.IPTABLES)
+            self.assertEqual(state_not_run.warnings, [])
+
+            # 3) rc=1 with unexpected error -> warning emitted and falls through to NONE.
+            runner_err = MockRunner(
+                which_map={"firewall-cmd": "/usr/bin/firewall-cmd"},
+                responses={
+                    ("firewall-cmd", "--state"): CommandResult(
+                        ("firewall-cmd", "--state"), 1, "", "Authorization failed\n"
+                    ),
+                },
+            )
+            state_err = detect_firewall_state(_make_system(root / "err", runner_err))
+            self.assertEqual(state_err.active_backend, FirewallBackend.NONE)
+            self.assertTrue(any("firewall-cmd --state" in w for w in state_err.warnings))
+            self.assertTrue(all(w.isascii() for w in state_err.warnings))
+
+            # 3b) rc=1 with empty stdout and stderr -> warning emitted and falls through to NONE.
+            runner_empty_err = MockRunner(
+                which_map={"firewall-cmd": "/usr/bin/firewall-cmd"},
+                responses={
+                    ("firewall-cmd", "--state"): CommandResult(("firewall-cmd", "--state"), 1, "", ""),
+                },
+            )
+            state_empty_err = detect_firewall_state(_make_system(root / "err_empty", runner_empty_err))
+            self.assertEqual(state_empty_err.active_backend, FirewallBackend.NONE)
+            self.assertFalse(state_empty_err.firewalld_active)
+            self.assertTrue(any("firewall-cmd --state" in w for w in state_empty_err.warnings))
+            self.assertTrue(all(w.isascii() for w in state_empty_err.warnings))
+
+            # 4) WgEnvironmentError on --state -> warning emitted and falls through.
+            runner_env = MockRunner(
+                which_map={"firewall-cmd": "/usr/bin/firewall-cmd"},
+                responses={("firewall-cmd", "--state"): WgEnvironmentError("missing dbus")},
+            )
+            state_env = detect_firewall_state(_make_system(root / "env", runner_env))
+            self.assertEqual(state_env.active_backend, FirewallBackend.NONE)
+            self.assertTrue(any("firewall-cmd --state" in w for w in state_env.warnings))
+
+            # 5) Active firewalld with failing/invalid/multi-line zone probes records warnings cleanly.
+            runner_zone_err = MockRunner(
+                which_map={"firewall-cmd": "/usr/bin/firewall-cmd"},
+                responses={
+                    ("firewall-cmd", "--state"): CommandResult((), 0, "running\n", ""),
+                    ("firewall-cmd", "--get-default-zone"): CommandResult((), 0, "bad zone!\n", ""),
+                    ("firewall-cmd", "--get-active-zones"): CommandResult((), 1, "", "dbus error"),
+                },
+            )
+            state_zone_err = detect_firewall_state(_make_system(root / "zerr", runner_zone_err))
+            self.assertEqual(state_zone_err.active_backend, FirewallBackend.FIREWALLD)
+            self.assertIsNone(state_zone_err.firewalld_default_zone)
+            self.assertEqual(state_zone_err.firewalld_active_zones, {})
+            self.assertTrue(any("--get-default-zone" in w for w in state_zone_err.warnings))
+            self.assertTrue(any("--get-active-zones" in w for w in state_zone_err.warnings))
+            self.assertTrue(all(w.isascii() for w in state_zone_err.warnings))
+
+            runner_zone_multiline = MockRunner(
+                which_map={"firewall-cmd": "/usr/bin/firewall-cmd"},
+                responses={
+                    ("firewall-cmd", "--state"): CommandResult((), 0, "running\n", ""),
+                    ("firewall-cmd", "--get-default-zone"): CommandResult((), 0, "public\ninternal\n", ""),
+                    ("firewall-cmd", "--get-active-zones"): CommandResult((), 0, "", ""),
+                },
+            )
+            state_zone_multiline = detect_firewall_state(_make_system(root / "zmulti", runner_zone_multiline))
+            self.assertEqual(state_zone_multiline.active_backend, FirewallBackend.FIREWALLD)
+            self.assertIsNone(state_zone_multiline.firewalld_default_zone)
+            self.assertTrue(any("--get-default-zone" in w for w in state_zone_multiline.warnings))
+            self.assertTrue(all(w.isascii() for w in state_zone_multiline.warnings))
+
+            # 6) DryRunCommandRunner delegates readonly firewall-cmd probes.
+            delegate = MockRunner(
+                which_map={"firewall-cmd": "/usr/bin/firewall-cmd"},
+                responses={
+                    ("firewall-cmd", "--state"): CommandResult((), 0, "running\n", ""),
+                    ("firewall-cmd", "--get-default-zone"): CommandResult((), 0, "public\n", ""),
+                    ("firewall-cmd", "--get-active-zones"): CommandResult(
+                        (), 0, "public (default)\n  interfaces: eth0\n", ""
+                    ),
+                },
+            )
+            dry_runner = DryRunCommandRunner(read_delegate=delegate)
+            state_dry = detect_firewall_state(_make_system(root / "dry", dry_runner))  # type: ignore[arg-type]
+            self.assertEqual(state_dry.active_backend, FirewallBackend.FIREWALLD)
+            self.assertEqual(state_dry.firewalld_default_zone, "public")
+            self.assertEqual(state_dry.firewalld_active_zones, {"public": ["eth0"]})
+            self.assertEqual(dry_runner.recorded_commands, [])
+            self.assertEqual(len(delegate.calls), 3)
+
+    def test_firewalld_select_nat_tool_and_build_nat_rules(self) -> None:
+        self.assertEqual(
+            select_nat_tool(
+                FirewallBackend.FIREWALLD,
+                has_nft=True,
+                has_iptables=True,
+                has_ip6tables=True,
+                ipv6_enabled=True,
+            ),
+            ("nft", []),
+        )
+        fb_tool, fb_warns = select_nat_tool(
+            FirewallBackend.FIREWALLD,
+            has_nft=False,
+            has_iptables=True,
+            has_ip6tables=True,
+            ipv6_enabled=True,
+        )
+        self.assertEqual(fb_tool, "iptables")
+        self.assertEqual(len(fb_warns), 1)
+        self.assertTrue(fb_warns[0].isascii())
+        self.assertIn("firewalld", fb_warns[0])
+
+        with self.assertRaises(WgEnvironmentError) as ctx_strict:
+            select_nat_tool(
+                FirewallBackend.FIREWALLD,
+                has_nft=False,
+                has_iptables=True,
+                has_ip6tables=False,
+                ipv6_enabled=True,
+                strict=True,
+            )
+        self.assertEqual(ctx_strict.exception.exit_code, ExitCode.ENV_ERROR)
+
+        with self.assertRaises(WgEnvironmentError) as ctx_none:
+            select_nat_tool(
+                FirewallBackend.FIREWALLD,
+                has_nft=False,
+                has_iptables=False,
+                has_ip6tables=False,
+                ipv6_enabled=False,
+                strict=True,
+            )
+        self.assertEqual(ctx_none.exception.exit_code, ExitCode.ENV_ERROR)
+
+        # FIREWALLD + nft generates subnet-scoped table inet wg_setup_<iface>.
+        nft_up, nft_down = build_nat_rules(
+            "nft",
+            "wg0",
+            "ens3",
+            "10.8.0.0/24",
+            "fd42:42:42::/64",
+            target_backend=FirewallBackend.FIREWALLD,
+        )
+        self.assertEqual(len(nft_up), 4)
+        self.assertIn("nft add table inet wg_setup_wg0", nft_up)
+        self.assertIn('nft add rule inet wg_setup_wg0 postrouting oifname \'"ens3"\' ip saddr 10.8.0.0/24 masquerade', nft_up)
+        self.assertIn('nft add rule inet wg_setup_wg0 postrouting oifname \'"ens3"\' ip6 saddr fd42:42:42::/64 masquerade', nft_up)
+        self.assertEqual(nft_down, ["nft delete table inet wg_setup_wg0 2>/dev/null || true"])
+
+        # FIREWALLD + iptables fallback omits redundant FORWARD rules.
+        ipt_up, ipt_down = build_nat_rules(
+            "iptables",
+            "wg0",
+            "ens3",
+            "10.8.0.0/24",
+            "fd42:42:42::/64",
+            target_backend=FirewallBackend.FIREWALLD,
+        )
+        self.assertEqual(
+            ipt_up,
+            [
+                "iptables -t nat -A POSTROUTING -s 10.8.0.0/24 -o ens3 -j MASQUERADE",
+                "ip6tables -t nat -A POSTROUTING -s fd42:42:42::/64 -o ens3 -j MASQUERADE",
+            ],
+        )
+        self.assertFalse(any("FORWARD" in line for line in ipt_up + ipt_down))
+        self.assertTrue(all(line.endswith("2>/dev/null || true") for line in ipt_down))
+
+    def test_os_family_enable_firewall_selection_validation_and_firewalld_plan(self) -> None:
+        # Both ufw and firewalld installed: debian -> UFW, unknown -> UFW, rhel -> FIREWALLD.
+        both_state = FirewallState(
+            FirewallBackend.NONE,
+            has_ufw=True,
+            has_nft=True,
+            has_iptables=True,
+            has_ip6tables=True,
+            has_firewalld=True,
+        )
+        plan_deb = FirewallManager.plan_rules(
+            both_state, [22], 51820, "wg0", "eth0", enable_firewall=True, os_family="debian"
+        )
+        self.assertEqual(plan_deb.target_backend, FirewallBackend.UFW)
+        self.assertEqual(plan_deb.os_family, "debian")
+
+        plan_unk = FirewallManager.plan_rules(
+            both_state, [22], 51820, "wg0", "eth0", enable_firewall=True, os_family="unknown"
+        )
+        self.assertEqual(plan_unk.target_backend, FirewallBackend.UFW)
+        self.assertEqual(plan_unk.os_family, "unknown")
+
+        plan_rhel = FirewallManager.plan_rules(
+            both_state, [22, 2222], 51820, "wg0", "eth0", enable_firewall=True, os_family=" RHEL "
+        )
+        self.assertEqual(plan_rhel.target_backend, FirewallBackend.FIREWALLD)
+        self.assertEqual(plan_rhel.os_family, "rhel")
+        self.assertTrue(plan_rhel.enabling_from_inactive)
+        # NONE -> FIREWALLD preview uses firewall-offline-cmd (NEVER --permanent) + systemctl enable --now firewalld.
+        self.assertTrue(any(line.startswith("firewall-offline-cmd") for line in plan_rhel.commands_preview))
+        self.assertFalse(any("--permanent" in line for line in plan_rhel.commands_preview))
+        self.assertTrue(any('priority="-32768"' in line and 'port="22"' in line for line in plan_rhel.commands_preview))
+        self.assertTrue(any('priority="-32768"' in line and 'port="2222"' in line for line in plan_rhel.commands_preview))
+        self.assertTrue(any("--add-port=51820/udp" in line for line in plan_rhel.commands_preview))
+        self.assertTrue(any("--new-zone=" in line for line in plan_rhel.commands_preview))
+        self.assertTrue(any("--new-policy=" in line for line in plan_rhel.commands_preview))
+        self.assertTrue(any("--set-target=ACCEPT" in line for line in plan_rhel.commands_preview))
+        self.assertEqual(plan_rhel.commands_preview[-1], "systemctl enable --now firewalld")
+        self.assertTrue(all(line.isascii() for line in plan_rhel.commands_preview))
+
+        # On debian without ufw, firewalld precedes nftables/iptables.
+        fwd_only = FirewallState(
+            FirewallBackend.NONE,
+            has_ufw=False,
+            has_nft=True,
+            has_iptables=True,
+            has_ip6tables=True,
+            has_firewalld=True,
+        )
+        self.assertEqual(
+            FirewallManager.plan_rules(
+                fwd_only, [22], 51820, "wg0", "eth0", enable_firewall=True, os_family="debian"
+            ).target_backend,
+            FirewallBackend.FIREWALLD,
+        )
+
+        # On rhel without firewalld, falls through ufw -> nftables -> iptables.
+        nft_only = FirewallState(
+            FirewallBackend.NONE,
+            has_ufw=False,
+            has_nft=True,
+            has_iptables=True,
+            has_ip6tables=True,
+            has_firewalld=False,
+        )
+        self.assertEqual(
+            FirewallManager.plan_rules(
+                nft_only, [22], 51820, "wg0", "eth0", enable_firewall=True, os_family="rhel"
+            ).target_backend,
+            FirewallBackend.NFTABLES,
+        )
+
+        # Active FIREWALLD preview uses firewall-cmd --permanent + firewall-cmd --reload.
+        active_fwd_state = FirewallState(
+            FirewallBackend.FIREWALLD,
+            has_ufw=False,
+            has_nft=True,
+            has_iptables=False,
+            has_ip6tables=False,
+            has_firewalld=True,
+            firewalld_active=True,
+            firewalld_default_zone="public",
+            firewalld_active_zones={"public": ["eth0"], "trusted": []},
+        )
+        plan_active_fwd = FirewallManager.plan_rules(
+            active_fwd_state, [22], 51820, "wg0", "eth0", os_family="rhel"
+        )
+        self.assertFalse(plan_active_fwd.enabling_from_inactive)
+        self.assertTrue(any(line.startswith("firewall-cmd --permanent") for line in plan_active_fwd.commands_preview))
+        self.assertFalse(any("firewall-offline-cmd" in line for line in plan_active_fwd.commands_preview))
+        self.assertTrue(any('priority="-32768"' in line and "--zone=public" in line for line in plan_active_fwd.commands_preview))
+        self.assertTrue(any("--zone=trusted" in line and "--add-port=51820/udp" in line for line in plan_active_fwd.commands_preview))
+        self.assertTrue(any("--add-egress-zone=public" in line for line in plan_active_fwd.commands_preview))
+        self.assertEqual(plan_active_fwd.commands_preview[-1], "firewall-cmd --reload")
+        self.assertTrue(all(line.isascii() for line in plan_active_fwd.commands_preview))
+
+        # Empty SSH ports on active FIREWALLD and NONE -> FIREWALLD raise ConflictError (Exit 4).
+        with self.assertRaises(ConflictError) as ctx_ssh1:
+            FirewallManager.plan_rules(active_fwd_state, [], 51820, "wg0", "eth0", os_family="rhel")
+        self.assertEqual(ctx_ssh1.exception.exit_code, ExitCode.CONFLICT_ERROR)
+
+        with self.assertRaises(ConflictError) as ctx_ssh2:
+            FirewallManager.plan_rules(both_state, [], 51820, "wg0", "eth0", enable_firewall=True, os_family="rhel")
+        self.assertEqual(ctx_ssh2.exception.exit_code, ExitCode.CONFLICT_ERROR)
+
+        # Invalid os_family and invalid paths raise ValidationError (Exit 2) without reflecting input.
+        secret_os = "ubuntu_secret_token"
+        for bad_os in (secret_os, "", "   ", "rhel\n", 123, None):
+            with self.assertRaises(ValidationError) as ctx_os:
+                FirewallManager.plan_rules(
+                    both_state, [22], 51820, "wg0", "eth0", os_family=bad_os  # type: ignore[arg-type]
+                )
+            self.assertEqual(ctx_os.exception.exit_code, ExitCode.USAGE_ERROR)
+            self.assertNotIn(secret_os, str(ctx_os.exception))
+            self.assertTrue(str(ctx_os.exception).isascii())
+
+        with self.assertRaises(ValidationError) as ctx_paths:
+            FirewallManager.plan_rules(
+                both_state, [22], 51820, "wg0", "eth0", paths="/etc"  # type: ignore[arg-type]
+            )
+        self.assertEqual(ctx_paths.exception.exit_code, ExitCode.USAGE_ERROR)
+
+        # All 4 backends absent -> Exit 3 naming firewalld as well.
+        none_tools = FirewallState(FirewallBackend.NONE, False, False, False, False, has_firewalld=False)
+        with self.assertRaises(WgEnvironmentError) as ctx_env:
+            FirewallManager.plan_rules(none_tools, [22], 51820, "wg0", "eth0", enable_firewall=True, os_family="rhel")
+        self.assertEqual(ctx_env.exception.exit_code, ExitCode.ENV_ERROR)
+        self.assertIn("firewalld", str(ctx_env.exception))
+
+        # M16a apply_with_rollback stub for FIREWALLD raises ExecutionError before creating snapshot_dir.
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            system = _make_system(root, MockRunner(), os_id="rhel", os_version="9")
+            snap_dir = root / "fwd_snap_unused"
+            with self.assertRaises(ExecutionError) as ctx_stub:
+                FirewallManager.apply_with_rollback(system, plan_rhel, snap_dir)
+            self.assertEqual(ctx_stub.exception.exit_code, ExitCode.RUNTIME_ERROR)
+            self.assertIn("M16b", str(ctx_stub.exception))
+            self.assertFalse(snap_dir.exists())
+
+            with self.assertRaises(ValidationError):
+                FirewallManager.apply_with_rollback(
+                    system, plan_rhel, snap_dir, system_mode="true"  # type: ignore[arg-type]
+                )
+            bad_ssh_fwd_plan = FirewallPlan(
+                target_backend=FirewallBackend.FIREWALLD,
+                enabling_from_inactive=False,
+                modify_firewall=True,
+                ssh_ports=[],
+                wg_port=51820,
+                iface="wg0",
+                ext_nic="eth0",
+                ipv6_enabled=False,
+            )
+            with self.assertRaises(ConflictError):
+                FirewallManager.apply_with_rollback(system, bad_ssh_fwd_plan, snap_dir)
+
+            for backend in (FirewallBackend.NFTABLES, FirewallBackend.FIREWALLD):
+                invalid_os_plan = FirewallPlan(
+                    target_backend=backend,
+                    enabling_from_inactive=True,
+                    modify_firewall=True,
+                    ssh_ports=[22],
+                    wg_port=51820,
+                    iface="wg0",
+                    ext_nic="eth0",
+                    ipv6_enabled=False,
+                    os_family="archlinux",
+                )
+                with self.assertRaises(ValidationError) as ctx_bad_os:
+                    FirewallManager.apply_with_rollback(system, invalid_os_plan, snap_dir)
+                self.assertEqual(ctx_bad_os.exception.exit_code, ExitCode.USAGE_ERROR)
+                self.assertFalse(snap_dir.exists())
+
+
+class TestRhelNftablesPersistenceAndSelinux(unittest.TestCase):
+    def test_rhel_nftables_previews_apply_rollback_and_restorecon(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            custom_paths = SystemPaths.under_root(root / "preview_paths")
+
+            # 1) Preview on RHEL uses /etc/sysconfig/nftables.conf (or custom SystemPaths.nftables_sysconfig_conf).
+            nft_inactive = FirewallState(FirewallBackend.NONE, False, True, False, False)
+            plan_prev_inact = FirewallManager.plan_rules(
+                nft_inactive, [22], 51820, "wg0", "eth0", enable_firewall=True, os_family="rhel"
+            )
+            self.assertIn("Write /etc/sysconfig/nftables.conf (table inet wg_setup_filter)", plan_prev_inact.commands_preview)
+            self.assertFalse(any("/etc/nftables.conf" in line for line in plan_prev_inact.commands_preview))
+
+            nft_active = FirewallState(FirewallBackend.NFTABLES, False, True, False, False, nft_service_enabled=True)
+            plan_prev_act = FirewallManager.plan_rules(
+                nft_active, [22], 51820, "wg0", "eth0", os_family="rhel", paths=custom_paths
+            )
+            self.assertIn(
+                f"nft -c -f <temp_nftables_conf> && update {custom_paths.nftables_sysconfig_conf}",
+                plan_prev_act.commands_preview,
+            )
+
+            # 2) NONE -> NFTABLES with SELinux Enforcing + restorecon:
+            #    auto-resolves os_family='rhel' from /etc/os-release when plan.os_family is None.
+            runner1 = MockRunner(
+                which_map={"nft": "/usr/sbin/nft", "getenforce": "/usr/sbin/getenforce", "restorecon": "/usr/sbin/restorecon"},
+                responses={
+                    ("getenforce",): CommandResult(("getenforce",), 0, "Enforcing\n", ""),
+                    ("nft", "list", "ruleset"): CommandResult(("nft", "list", "ruleset"), 0, "table ip old {}\n", ""),
+                },
+            )
+            sys1 = _make_system(root / "rhel_none", runner1, os_id="rocky", os_version="9.4")
+            plan_none = FirewallPlan(
+                target_backend=FirewallBackend.NFTABLES,
+                enabling_from_inactive=True,
+                modify_firewall=True,
+                ssh_ports=[22],
+                wg_port=51820,
+                iface="wg0",
+                ext_nic="eth0",
+                ipv6_enabled=False,
+                os_family=None,
+            )
+            undo1 = FirewallManager.apply_with_rollback(sys1, plan_none, root / "snap1")
+            self.assertTrue(sys1.paths.nftables_sysconfig_conf.exists())
+            self.assertFalse(sys1.paths.nftables_conf.exists())
+
+            cmds1 = [c.args for c in runner1.calls]
+            restorecon_cmd = ("restorecon", str(sys1.paths.nftables_sysconfig_conf))
+            enable_cmd = ("systemctl", "enable", "--now", "nftables")
+            self.assertIn(restorecon_cmd, cmds1)
+            self.assertLess(cmds1.index(restorecon_cmd), cmds1.index(enable_cmd))
+
+            # Absent originally -> rollback unlinks nftables_sysconfig_conf and NEVER runs restorecon on unlinked path.
+            runner1.calls.clear()
+            assert undo1.undo_fn is not None
+            undo1.undo_fn()
+            self.assertFalse(sys1.paths.nftables_sysconfig_conf.exists())
+            self.assertFalse(any(c.args[0] == "restorecon" for c in runner1.calls))
+
+            # 3) Active NFTABLES with preexisting sysconfig file + SELinux restorecon on apply & rollback:
+            runner2 = MockRunner(
+                which_map={"nft": "/usr/sbin/nft", "getenforce": "/usr/sbin/getenforce", "restorecon": "/usr/sbin/restorecon"},
+                responses={
+                    ("getenforce",): CommandResult(("getenforce",), 0, "Enforcing\n", ""),
+                    ("nft", "list", "ruleset"): CommandResult(("nft", "list", "ruleset"), 0, "table inet f {}\n", ""),
+                    ("nft", "-j", "list", "ruleset"): CommandResult(
+                        ("nft", "-j", "list", "ruleset"),
+                        0,
+                        json.dumps({"nftables": [{"chain": {"family": "inet", "table": "f", "name": "in", "type": "filter", "hook": "input"}}]}),
+                        "",
+                    ),
+                    ("systemctl", "is-enabled", "--quiet", "nftables"): CommandResult((), 0, "enabled\n", ""),
+                },
+            )
+            sys2 = _make_system(root / "rhel_act", runner2, os_id="rhel", os_version="9")
+            sys2.paths.nftables_sysconfig_conf.parent.mkdir(parents=True, exist_ok=True)
+            sys2.paths.nftables_sysconfig_conf.write_text("# orig sysconfig nft\n", encoding="utf-8")
+            os.chmod(sys2.paths.nftables_sysconfig_conf, 0o640)
+            plan_act = FirewallPlan(
+                target_backend=FirewallBackend.NFTABLES,
+                enabling_from_inactive=False,
+                modify_firewall=True,
+                ssh_ports=[22],
+                wg_port=51820,
+                iface="wg0",
+                ext_nic="eth0",
+                ipv6_enabled=False,
+                os_family="rhel",
+            )
+            undo2 = FirewallManager.apply_with_rollback(sys2, plan_act, root / "snap2")
+            self.assertIn(("restorecon", str(sys2.paths.nftables_sysconfig_conf)), [c.args for c in runner2.calls])
+
+            runner2.calls.clear()
+            assert undo2.undo_fn is not None
+            undo2.undo_fn()
+            rb_cmds2 = [c.args for c in runner2.calls]
+            self.assertEqual(sys2.paths.nftables_sysconfig_conf.read_text(encoding="utf-8"), "# orig sysconfig nft\n")
+            self.assertEqual(stat.S_IMODE(sys2.paths.nftables_sysconfig_conf.stat().st_mode), 0o640)
+            self.assertIn(("restorecon", str(sys2.paths.nftables_sysconfig_conf)), rb_cmds2)
+            self.assertLess(
+                rb_cmds2.index(("restorecon", str(sys2.paths.nftables_sysconfig_conf))),
+                rb_cmds2.index(("nft", "-f", "-")),
+            )
+
+            # 4) Active NFTABLES with disabled service warns using sysconfig path and skips restorecon.
+            runner2_dis = MockRunner(
+                which_map={"nft": "/usr/sbin/nft", "getenforce": "/usr/sbin/getenforce", "restorecon": "/usr/sbin/restorecon"},
+                responses={
+                    ("getenforce",): CommandResult((), 0, "Enforcing\n", ""),
+                    ("nft", "list", "ruleset"): CommandResult((), 0, "table inet f {}\n", ""),
+                    ("nft", "-j", "list", "ruleset"): CommandResult((), 0, json.dumps({"nftables": []}), ""),
+                    ("systemctl", "is-enabled", "--quiet", "nftables"): CommandResult((), 1, "disabled\n", ""),
+                },
+            )
+            sys2_dis = _make_system(root / "rhel_dis", runner2_dis, os_id="rhel", os_version="9")
+            err_dis = io.StringIO()
+            FirewallManager.apply_with_rollback(sys2_dis, plan_act, root / "snap2_dis", stderr=err_dis)
+            self.assertIn(str(sys2_dis.paths.nftables_sysconfig_conf), err_dis.getvalue())
+            self.assertFalse(any(c.args[0] == "restorecon" for c in runner2_dis.calls))
+
+            # 5) Failing restorecon emits [WARN] without aborting apply or rollback,
+            #    and system_mode=False / DryRunCommandRunner skips restorecon completely.
+            runner_warn = MockRunner(
+                which_map={"nft": "/usr/sbin/nft", "getenforce": "/usr/sbin/getenforce", "restorecon": "/usr/sbin/restorecon"},
+                responses={
+                    ("getenforce",): CommandResult((), 0, "Enforcing\n", ""),
+                    ("nft", "list", "ruleset"): CommandResult((), 0, "table ip old {}\n", ""),
+                },
+            )
+            runner_warn.queue_responses(
+                ("restorecon", str((SystemPaths.under_root(root / "rhel_warn")).nftables_sysconfig_conf)),
+                [
+                    CommandResult(("restorecon",), 1, "", "selinux error"),
+                    ExecutionError("restorecon crashed"),
+                ],
+            )
+            sys_warn = _make_system(root / "rhel_warn", runner_warn, os_id="rhel", os_version="9")
+            sys_warn.paths.nftables_sysconfig_conf.parent.mkdir(parents=True, exist_ok=True)
+            sys_warn.paths.nftables_sysconfig_conf.write_text("# pre\n", encoding="utf-8")
+            err_warn = io.StringIO()
+            undo_warn = FirewallManager.apply_with_rollback(sys_warn, plan_none, root / "snap_warn", stderr=err_warn)
+            self.assertIn("[WARN]", err_warn.getvalue())
+            self.assertTrue(err_warn.getvalue().isascii())
+            assert undo_warn.undo_fn is not None
+            undo_warn.undo_fn()
+            warn_lines = [line for line in err_warn.getvalue().splitlines() if line.startswith("[WARN]")]
+            self.assertEqual(len(warn_lines), 2)
+            self.assertTrue(err_warn.getvalue().isascii())
+            self.assertEqual(sys_warn.paths.nftables_sysconfig_conf.read_text(encoding="utf-8"), "# pre\n")
+
+            runner_nomode = MockRunner(
+                which_map={"nft": "/usr/sbin/nft", "getenforce": "/usr/sbin/getenforce", "restorecon": "/usr/sbin/restorecon"},
+                responses={("getenforce",): CommandResult((), 0, "Enforcing\n", "")},
+            )
+            sys_nomode = _make_system(root / "rhel_nomode", runner_nomode, os_id="rhel", os_version="9")
+            FirewallManager.apply_with_rollback(sys_nomode, plan_none, root / "snap_nomode", system_mode=False)
+            self.assertFalse(any(c.args[0] == "restorecon" for c in runner_nomode.calls))
+
+            dry_runner = DryRunCommandRunner(read_delegate=runner_nomode)
+            sys_dry = _make_system(root / "rhel_dry", dry_runner, os_id="rhel", os_version="9")  # type: ignore[arg-type]
+            FirewallManager.apply_with_rollback(sys_dry, plan_none, root / "snap_dry", system_mode=True)
+            self.assertFalse(any("restorecon" in cmd for cmd in dry_runner.recorded_commands))
+
+
+class TestRhelIptablesPersistence(unittest.TestCase):
+    def test_rhel_iptables_previews_present_partial_and_absent_scripts(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            state = FirewallState(
+                FirewallBackend.IPTABLES,
+                has_ufw=False,
+                has_nft=False,
+                has_iptables=True,
+                has_ip6tables=True,
+                ipv6_kernel_available=True,
+            )
+            # 1) paths=None previews default SystemPaths init scripts without touching host FS.
+            plan_default_v6 = FirewallManager.plan_rules(
+                state, [22], 51820, "wg0", "eth0", ipv6_enabled=True, os_family="rhel"
+            )
+            self.assertEqual(
+                plan_default_v6.commands_preview[-2:],
+                ["/usr/libexec/iptables/iptables.init save", "/usr/libexec/iptables/ip6tables.init save"],
+            )
+            plan_default_v4 = FirewallManager.plan_rules(
+                state, [22], 51820, "wg0", "eth0", ipv6_enabled=False, os_family="rhel"
+            )
+            self.assertEqual(plan_default_v4.commands_preview[-1], "/usr/libexec/iptables/iptables.init save")
+            self.assertFalse(any("ip6tables.init" in line for line in plan_default_v4.commands_preview))
+
+            # 2) Isolated paths with both scripts present -> previews both, no warnings.
+            paths_both = SystemPaths.under_root(root / "both")
+            paths_both.iptables_init.parent.mkdir(parents=True, exist_ok=True)
+            paths_both.iptables_init.write_text("#!/bin/sh\n", encoding="utf-8")
+            paths_both.ip6tables_init.write_text("#!/bin/sh\n", encoding="utf-8")
+            plan_both = FirewallManager.plan_rules(
+                state, [22], 51820, "wg0", "eth0", ipv6_enabled=True, os_family="rhel", paths=paths_both
+            )
+            self.assertEqual(
+                plan_both.commands_preview[-2:],
+                [f"{paths_both.iptables_init} save", f"{paths_both.ip6tables_init} save"],
+            )
+            self.assertEqual(plan_both.warnings, [])
+
+            # 3) Isolated paths with iptables.init present and ip6tables.init absent -> warns for ip6tables.init.
+            paths_v4_only = SystemPaths.under_root(root / "v4only")
+            paths_v4_only.iptables_init.parent.mkdir(parents=True, exist_ok=True)
+            paths_v4_only.iptables_init.write_text("#!/bin/sh\n", encoding="utf-8")
+            plan_v4_only = FirewallManager.plan_rules(
+                state, [22], 51820, "wg0", "eth0", ipv6_enabled=True, os_family="rhel", paths=paths_v4_only
+            )
+            self.assertEqual(plan_v4_only.commands_preview[-1], f"{paths_v4_only.iptables_init} save")
+            self.assertFalse(any("ip6tables.init" in line for line in plan_v4_only.commands_preview))
+            self.assertTrue(any("ip6tables.init" in w for w in plan_v4_only.warnings))
+
+            # 4) Isolated paths with neither script (RHEL 10) -> warns for both, omits save commands.
+            paths_none = SystemPaths.under_root(root / "rhel10")
+            plan_rhel10 = FirewallManager.plan_rules(
+                state, [22], 51820, "wg0", "eth0", ipv6_enabled=True, os_family="rhel", paths=paths_none
+            )
+            self.assertFalse(any("save" in line for line in plan_rhel10.commands_preview))
+            self.assertTrue(any("iptables.init" in w for w in plan_rhel10.warnings))
+            self.assertTrue(any("ip6tables.init" in w for w in plan_rhel10.warnings))
+            self.assertTrue(all(w.isascii() for w in plan_rhel10.warnings))
+
+    def test_rhel_iptables_apply_and_rollback_dual_stack_v4_only_absent_and_failures(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            # 1) Both scripts present + ipv6_enabled=True -> saves & rollback re-saves both with LC_ALL=C.
+            runner1 = MockRunner(
+                which_map={"iptables": "/usr/sbin/iptables", "ip6tables": "/usr/sbin/ip6tables"},
+                responses={
+                    ("iptables-save",): CommandResult(("iptables-save",), 0, "*filter\nCOMMIT\n", ""),
+                    ("ip6tables-save",): CommandResult(("ip6tables-save",), 0, "*filter\nCOMMIT\n", ""),
+                },
+            )
+            sys1 = _make_system(root / "dual", runner1, ipv6_available=True, os_id="rhel", os_version="9")
+            sys1.paths.iptables_init.parent.mkdir(parents=True, exist_ok=True)
+            sys1.paths.iptables_init.write_text("#!/bin/sh\n", encoding="utf-8")
+            sys1.paths.ip6tables_init.write_text("#!/bin/sh\n", encoding="utf-8")
+            plan_v6 = FirewallPlan(
+                target_backend=FirewallBackend.IPTABLES,
+                enabling_from_inactive=False,
+                modify_firewall=True,
+                ssh_ports=[22],
+                wg_port=51820,
+                iface="wg0",
+                ext_nic="eth0",
+                ipv6_enabled=True,
+                os_family="rhel",
+            )
+            err1 = io.StringIO()
+            undo1 = FirewallManager.apply_with_rollback(sys1, plan_v6, root / "snap1", stderr=err1)
+            self.assertEqual(err1.getvalue(), "")
+            self.assertEqual(
+                runner1.calls[-2:],
+                [
+                    RecordedCall((str(sys1.paths.iptables_init), "save"), None, True, {"LC_ALL": "C"}, False),
+                    RecordedCall((str(sys1.paths.ip6tables_init), "save"), None, True, {"LC_ALL": "C"}, False),
+                ],
+            )
+            runner1.calls.clear()
+            assert undo1.undo_fn is not None
+            undo1.undo_fn()
+            self.assertEqual(
+                [(c.args, c.input_text) for c in runner1.calls],
+                [
+                    (("iptables-restore",), "*filter\nCOMMIT\n"),
+                    (("ip6tables-restore",), "*filter\nCOMMIT\n"),
+                    ((str(sys1.paths.iptables_init), "save"), None),
+                    ((str(sys1.paths.ip6tables_init), "save"), None),
+                ],
+            )
+
+            # 2) ipv6_enabled=False -> saves & rollback re-saves ONLY iptables_init.
+            runner1.calls.clear()
+            plan_v4 = FirewallPlan(
+                target_backend=FirewallBackend.IPTABLES,
+                enabling_from_inactive=False,
+                modify_firewall=True,
+                ssh_ports=[22],
+                wg_port=51820,
+                iface="wg0",
+                ext_nic="eth0",
+                ipv6_enabled=False,
+                os_family="rhel",
+            )
+            undo_v4 = FirewallManager.apply_with_rollback(sys1, plan_v4, root / "snap_v4", stderr=err1)
+            self.assertEqual(runner1.calls[-1].args, (str(sys1.paths.iptables_init), "save"))
+            self.assertFalse(any(c.args == (str(sys1.paths.ip6tables_init), "save") for c in runner1.calls))
+            runner1.calls.clear()
+            assert undo_v4.undo_fn is not None
+            undo_v4.undo_fn()
+            self.assertIn((str(sys1.paths.iptables_init), "save"), [c.args for c in runner1.calls])
+            self.assertNotIn((str(sys1.paths.ip6tables_init), "save"), [c.args for c in runner1.calls])
+
+            # 3) Absent scripts (RHEL 10) and symlinked iptables_init -> [WARN], no save call, clean rollback.
+            runner_abs = MockRunner(
+                which_map={"iptables": "/usr/sbin/iptables"},
+                responses={("iptables-save",): CommandResult(("iptables-save",), 0, "*filter\nCOMMIT\n", "")},
+            )
+            sys_abs = _make_system(root / "rhel10", runner_abs, ipv6_available=False, os_id="rhel", os_version="10")
+            sys_abs.paths.iptables_init.parent.mkdir(parents=True, exist_ok=True)
+            real_script = root / "real.init"
+            real_script.write_text("#!/bin/sh\n", encoding="utf-8")
+            os.symlink(real_script, sys_abs.paths.iptables_init)
+            err_abs = io.StringIO()
+            undo_abs = FirewallManager.apply_with_rollback(sys_abs, plan_v4, root / "snap_abs", stderr=err_abs)
+            self.assertIn("[WARN]", err_abs.getvalue())
+            self.assertTrue(err_abs.getvalue().isascii())
+            self.assertFalse(any(c.args[-1:] == ("save",) for c in runner_abs.calls))
+            runner_abs.calls.clear()
+            assert undo_abs.undo_fn is not None
+            undo_abs.undo_fn()
+            self.assertEqual([c.args for c in runner_abs.calls], [("iptables-restore",)])
+
+            # 4) Failing init save during apply -> [WARN], no abort, rollback skips;
+            #    failing init save during rollback -> [WARN] without Exit 6.
+            runner_fail = MockRunner(
+                which_map={"iptables": "/usr/sbin/iptables"},
+                responses={("iptables-save",): CommandResult(("iptables-save",), 0, "*filter\nCOMMIT\n", "")},
+            )
+            sys_fail = _make_system(root / "fail", runner_fail, ipv6_available=False, os_id="rhel", os_version="9")
+            sys_fail.paths.iptables_init.parent.mkdir(parents=True, exist_ok=True)
+            sys_fail.paths.iptables_init.write_text("#!/bin/sh\n", encoding="utf-8")
+            runner_fail.queue_responses(
+                (str(sys_fail.paths.iptables_init), "save"),
+                [
+                    CommandResult((str(sys_fail.paths.iptables_init), "save"), 1, "", "save failed"),
+                    CommandResult((str(sys_fail.paths.iptables_init), "save"), 0, "", ""),
+                    CommandResult((str(sys_fail.paths.iptables_init), "save"), 1, "", "rb save failed"),
+                ],
+            )
+            err_fail1 = io.StringIO()
+            undo_fail1 = FirewallManager.apply_with_rollback(sys_fail, plan_v4, root / "snap_f1", stderr=err_fail1)
+            self.assertIn("[WARN]", err_fail1.getvalue())
+            self.assertTrue(err_fail1.getvalue().isascii())
+            runner_fail.calls.clear()
+            assert undo_fail1.undo_fn is not None
+            undo_fail1.undo_fn()
+            self.assertEqual([c.args for c in runner_fail.calls], [("iptables-restore",)])
+
+            err_fail2 = io.StringIO()
+            undo_fail2 = FirewallManager.apply_with_rollback(sys_fail, plan_v4, root / "snap_f2", stderr=err_fail2)
+            self.assertEqual(err_fail2.getvalue(), "")
+            runner_fail.calls.clear()
+            assert undo_fail2.undo_fn is not None
+            undo_fail2.undo_fn()
+            self.assertIn("[WARN]", err_fail2.getvalue())
+            self.assertTrue(err_fail2.getvalue().isascii())
+            self.assertEqual(
+                [c.args for c in runner_fail.calls],
+                [("iptables-restore",), (str(sys_fail.paths.iptables_init), "save")],
+            )
 
 
 if __name__ == "__main__":
