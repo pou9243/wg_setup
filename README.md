@@ -168,7 +168,7 @@ Global flags are accepted **before or after** any subcommand:
 | `--dns IPS_OR_NONE` | `1.1.1.1` (full) / `none` (split) | Comma-separated DNS server IPs, or `none` (omits the `DNS =` line). |
 | `--use-psk` / `--no-psk` | `--use-psk` | Enable or disable per-peer PresharedKey generation by default. |
 | `--keepalive SEC` | `25` | Default `PersistentKeepalive` interval in seconds (`0-65535`). |
-| `--store-client-key` / `--no-store-client-key` | `--store-client-key` | Whether client `.conf` files (`0600`) are stored in `<config-dir>/clients/` by default. |
+| `--store-client-key` / `--no-store-client-key` | `--store-client-key` | Default client key storage policy (`<config-dir>/clients/`, `0600`) recorded in SSOT headers; inherited by `--non-interactive` `peer add` (and interactive `peer add` when `--qr`/`--output` is passed), while interactive `peer add` without delivery flags prompts you to choose among options `[1]`–`[3]`. |
 | `--ssh-port PORT[,PORT]` | Auto-detected | Additional SSH TCP port(s) to include before firewall changes (repeatable or CSV). |
 | `--enable-firewall` | `false` | Configure and enable a firewall (`ufw` -> `nftables` -> `iptables`) when none is active. |
 | `--auto-install-deps` | `false` | Automatically install missing `wireguard-tools` via `apt-get` (system mode only). |
@@ -296,7 +296,7 @@ Before connecting, make sure **UDP port `51820`** (or your custom `--port`) is a
 The behaviors below describe what the code is designed to do. They are best-effort safeguards and **not** a substitute for reviewing `--dry-run` output, auditing the code, or maintaining out-of-band server access.
 
 - **File Permissions:** `<config-dir>`, `clients/`, and `backups/` are created/checked with `0700` permissions. Server configs, client configs, temporary `wg syncconf` strip files, and rollback snapshots are opened with `0600` permissions and `O_NOFOLLOW` (rejecting symlinks, FIFOs, sockets, and devices).
-- **Secret Redaction & Piping:** `PrivateKey` and `PresharedKey` values are redacted as `***REDACTED***` in CLI logs, exception messages, plan previews, and default `peer show` output. QR payloads are piped to `qrencode` via `stdin` rather than passed as command-line arguments.
+- **Secret Redaction & Piping:** `PrivateKey` and `PresharedKey` values are redacted as `***REDACTED***` in CLI logs, exception messages, and default `peer show` output (and shown as `<DRY_RUN_KEY>` in plan previews and `--dry-run` output). QR payloads are piped to `qrencode` via `stdin` rather than passed as command-line arguments.
 - **SSH Port Checks:** Inspects `sshd_config` (including recursive `Include` and `sshd_config.d/*.conf`), systemd `ssh.socket`, `ss -tlnp`, and `SSH_CONNECTION`. If a firewall change is requested and no SSH port is detected, execution stops until `--ssh-port` is supplied (or entered interactively). Because non-standard SSH setups can still differ, always verify detected ports in `--dry-run` or the confirmation prompt before applying firewall changes.
 - **Firewall Backends & NAT:** Supports `ufw`, `nftables`, and `iptables` (+`ip6tables`), inserting IPv4/IPv6 SSH allow rules at the top of input chains before allowing the WireGuard UDP port and forwarding/NAT traffic, and writes IP forwarding settings to `/etc/sysctl.d/99-wg-setup.conf`.
 - **Managed Files Layout:**

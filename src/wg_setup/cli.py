@@ -168,7 +168,11 @@ class _CliArgumentParser(argparse.ArgumentParser):
             pass
 
 
-def _add_psk_and_store_flags(parser: argparse.ArgumentParser) -> None:
+def _add_psk_and_store_flags(
+    parser: argparse.ArgumentParser,
+    *,
+    is_override: bool = False,
+) -> None:
     """Attach mutually exclusive --use-psk/--no-psk and --store-client-key/--no-store-client-key."""
     psk_group = parser.add_mutually_exclusive_group()
     psk_group.add_argument(
@@ -176,14 +180,22 @@ def _add_psk_and_store_flags(parser: argparse.ArgumentParser) -> None:
         dest="use_psk",
         action="store_true",
         default=None,
-        help="Enable per-peer PresharedKey (default).",
+        help=(
+            "Enable per-peer PresharedKey (overrides server default)."
+            if is_override
+            else "Enable per-peer PresharedKey (default)."
+        ),
     )
     psk_group.add_argument(
         "--no-psk",
         dest="use_psk",
         action="store_false",
         default=None,
-        help="Disable per-peer PresharedKey.",
+        help=(
+            "Disable per-peer PresharedKey (overrides server default)."
+            if is_override
+            else "Disable per-peer PresharedKey."
+        ),
     )
 
     store_group = parser.add_mutually_exclusive_group()
@@ -192,14 +204,22 @@ def _add_psk_and_store_flags(parser: argparse.ArgumentParser) -> None:
         dest="store_client_key",
         action="store_true",
         default=None,
-        help="Store client configuration (0600) on server (default).",
+        help=(
+            "Store client configuration (0600) on server (overrides server default)."
+            if is_override
+            else "Store client configuration (0600) on server (default)."
+        ),
     )
     store_group.add_argument(
         "--no-store-client-key",
         dest="store_client_key",
         action="store_false",
         default=None,
-        help="Do not store client PrivateKey on server.",
+        help=(
+            "Do not store client PrivateKey on server (overrides server default)."
+            if is_override
+            else "Do not store client PrivateKey on server."
+        ),
     )
 
 
@@ -246,7 +266,8 @@ def _create_parsers(
 
     root_parser = _CliArgumentParser(
         prog="wg-setup",
-        description="Safe WireGuard VPN server setup and peer management CLI.",
+        description="WireGuard VPN server setup and peer management CLI.",
+        epilog="Run 'wg-setup' with no subcommand in an interactive TTY to open the management menu.",
         parents=[common_parent],
         stream_target=stream_target,
     )
@@ -297,7 +318,7 @@ def _create_parsers(
         "--tunnel-mode",
         choices=("full", "split"),
         default=None,
-        help="Default client tunnel mode (full or split).",
+        help="Default client tunnel mode (full or split; default: full).",
     )
     init_parser.add_argument(
         "--allowed-ips",
@@ -309,7 +330,7 @@ def _create_parsers(
         "--dns",
         type=str,
         default=None,
-        help="Comma-separated DNS server IPs or 'none'.",
+        help="Comma-separated DNS server IPs or 'none' (default: 1.1.1.1 for full, none for split).",
     )
     _add_psk_and_store_flags(init_parser)
     init_parser.add_argument(
@@ -395,7 +416,7 @@ def _create_parsers(
         default=None,
         help="Override PersistentKeepalive seconds (0-65535).",
     )
-    _add_psk_and_store_flags(peer_add_parser)
+    _add_psk_and_store_flags(peer_add_parser, is_override=True)
     peer_add_parser.add_argument(
         "--output",
         dest="output_path",
@@ -413,7 +434,7 @@ def _create_parsers(
         "--qr-format",
         choices=("auto", "utf8", "ascii"),
         default=QrFormat.AUTO.value,
-        help="Terminal QR output encoding (auto, utf8, ascii).",
+        help="Terminal QR output encoding (auto, utf8, ascii; default: auto).",
     )
     peer_add_parser.add_argument(
         "--auto-install-deps",
@@ -439,7 +460,7 @@ def _create_parsers(
         "name",
         nargs="?",
         default=None,
-        help="Managed peer name to remove.",
+        help="Managed peer name to remove (required in --non-interactive).",
     )
     peer_remove_parser.add_argument(
         "--yes",
@@ -467,7 +488,7 @@ def _create_parsers(
         "name",
         nargs="?",
         default=None,
-        help="Managed peer name to inspect.",
+        help="Managed peer name to inspect (required in --non-interactive).",
     )
     peer_show_parser.add_argument(
         "--reveal-secrets",
@@ -487,13 +508,13 @@ def _create_parsers(
         "name",
         nargs="?",
         default=None,
-        help="Managed peer name to render as QR code.",
+        help="Managed peer name to render as QR code (required in --non-interactive).",
     )
     peer_qr_parser.add_argument(
         "--qr-format",
         choices=("auto", "utf8", "ascii"),
         default=QrFormat.AUTO.value,
-        help="Terminal QR output encoding (auto, utf8, ascii).",
+        help="Terminal QR output encoding (auto, utf8, ascii; default: auto).",
     )
     peer_qr_parser.add_argument(
         "--auto-install-deps",
