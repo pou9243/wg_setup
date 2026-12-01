@@ -467,6 +467,15 @@ def _standard_runner(
             "",
         ),
     )
+    runner.set_response(
+        ["systemctl", "show", "sshd.socket", "-p", "ActiveState", "-p", "UnitFileState", "-p", "Listen"],
+        CommandResult(
+            ("systemctl", "show", "sshd.socket", "-p", "ActiveState", "-p", "UnitFileState", "-p", "Listen"),
+            1,
+            "",
+            "",
+        ),
+    )
     ss_lines = "\n".join(
         f'LISTEN 0 128 0.0.0.0:{p} 0.0.0.0:* users:(("sshd",pid=100,fd=3))'
         for p in ssh_ports

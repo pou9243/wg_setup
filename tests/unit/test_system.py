@@ -33,6 +33,7 @@ from wg_setup.system import (
     SystemPaths,
     _DEFAULT_READONLY_PREFIXES,
     _redact_sensitive_output,
+    get_os_family,
 )
 
 
@@ -165,7 +166,25 @@ class TestSystemPathsAndCommandResult(unittest.TestCase):
             paths.sockets_target_wants_ssh,
             Path("/etc/systemd/system/sockets.target.wants/ssh.socket"),
         )
+        self.assertEqual(
+            paths.sshd_socket_units,
+            (
+                Path("/etc/systemd/system/sshd.socket"),
+                Path("/usr/lib/systemd/system/sshd.socket"),
+                Path("/lib/systemd/system/sshd.socket"),
+            ),
+        )
+        self.assertEqual(paths.sshd_socket_d, Path("/etc/systemd/system/sshd.socket.d"))
+        self.assertEqual(
+            paths.sockets_target_wants_sshd,
+            Path("/etc/systemd/system/sockets.target.wants/sshd.socket"),
+        )
         self.assertEqual(paths.nftables_conf, Path("/etc/nftables.conf"))
+        self.assertEqual(paths.nftables_sysconfig_conf, Path("/etc/sysconfig/nftables.conf"))
+        self.assertEqual(paths.firewalld_dir, Path("/etc/firewalld"))
+        self.assertEqual(paths.iptables_init, Path("/usr/libexec/iptables/iptables.init"))
+        self.assertEqual(paths.ip6tables_init, Path("/usr/libexec/iptables/ip6tables.init"))
+        self.assertEqual(paths.selinux_enforce, Path("/sys/fs/selinux/enforce"))
         self.assertEqual(paths.ufw_user_rules, Path("/etc/ufw/user.rules"))
         self.assertEqual(paths.ufw_user6_rules, Path("/etc/ufw/user6.rules"))
         self.assertEqual(paths.ufw_default_conf, Path("/etc/default/ufw"))
@@ -195,7 +214,25 @@ class TestSystemPathsAndCommandResult(unittest.TestCase):
                 paths.sockets_target_wants_ssh,
                 root / "etc/systemd/system/sockets.target.wants/ssh.socket",
             )
+            self.assertEqual(
+                paths.sshd_socket_units,
+                (
+                    root / "etc/systemd/system/sshd.socket",
+                    root / "usr/lib/systemd/system/sshd.socket",
+                    root / "lib/systemd/system/sshd.socket",
+                ),
+            )
+            self.assertEqual(paths.sshd_socket_d, root / "etc/systemd/system/sshd.socket.d")
+            self.assertEqual(
+                paths.sockets_target_wants_sshd,
+                root / "etc/systemd/system/sockets.target.wants/sshd.socket",
+            )
             self.assertEqual(paths.nftables_conf, root / "etc/nftables.conf")
+            self.assertEqual(paths.nftables_sysconfig_conf, root / "etc/sysconfig/nftables.conf")
+            self.assertEqual(paths.firewalld_dir, root / "etc/firewalld")
+            self.assertEqual(paths.iptables_init, root / "usr/libexec/iptables/iptables.init")
+            self.assertEqual(paths.ip6tables_init, root / "usr/libexec/iptables/ip6tables.init")
+            self.assertEqual(paths.selinux_enforce, root / "sys/fs/selinux/enforce")
             self.assertEqual(paths.ufw_user_rules, root / "etc/ufw/user.rules")
             self.assertEqual(paths.ufw_user6_rules, root / "etc/ufw/user6.rules")
             self.assertEqual(paths.ufw_default_conf, root / "etc/default/ufw")
@@ -216,6 +253,9 @@ class TestSystemPathsAndCommandResult(unittest.TestCase):
     def test_supported_os_versions_constant(self) -> None:
         self.assertEqual(SUPPORTED_OS_VERSIONS["ubuntu"], frozenset({"22.04", "24.04"}))
         self.assertEqual(SUPPORTED_OS_VERSIONS["debian"], frozenset({"12"}))
+        for rhel_id in ("rhel", "rocky", "almalinux", "ol", "centos"):
+            self.assertEqual(SUPPORTED_OS_VERSIONS[rhel_id], frozenset({"9", "10"}))
+        self.assertNotIn("fedora", SUPPORTED_OS_VERSIONS)
 
 
 class TestSubprocessCommandRunner(unittest.TestCase):
@@ -667,6 +707,144 @@ class TestDryRunCommandRunner(unittest.TestCase):
         with self.assertRaises(ValidationError):
             runner.run([])
 
+    def test_firewall_cmd_readonly_arg_order_getenforce_and_blocked_commands(self) -> None:
+        self.assertIn(("getenforce",), _DEFAULT_READONLY_PREFIXES)
+        self.assertFalse(any(p[0] == "firewall-cmd" for p in _DEFAULT_READONLY_PREFIXES))
+
+        delegate = MockRunner(default_returncode=0)
+        delegate.set_response(["getenforce"], CommandResult(("getenforce",), 0, "Enforcing\n", ""))
+        runner = DryRunCommandRunner(read_delegate=delegate)
+
+        # getenforce delegates by default.
+        res_enf = runner.run(["getenforce"])
+        self.assertEqual(res_enf.stdout, "Enforcing\n")
+        self.assertEqual(runner.recorded_commands, [])
+        self.assertEqual(len(delegate.calls), 1)
+
+        # Read-only firewall-cmd forms (including modifiers before/after inspection flags).
+        readonly_fw_cmds = [
+            ["firewall-cmd", "--state"],
+            ["firewall-cmd", "--version"],
+            ["firewall-cmd", "--get-default-zone"],
+            ["firewall-cmd", "--get-active-zones"],
+            ["firewall-cmd", "--get-zones"],
+            ["firewall-cmd", "--get-policies"],
+            ["firewall-cmd", "--list-all"],
+            ["firewall-cmd", "--zone=public", "--list-all"],
+            ["firewall-cmd", "--zone", "public", "--list-ports"],
+            ["firewall-cmd", "--permanent", "--zone=public", "--list-rich-rules"],
+            ["firewall-cmd", "--quiet", "--state"],
+            ["firewall-cmd", "--get-zone-of-interface=eth0"],
+            ["firewall-cmd", "--get-zone-of-interface", "eth0"],
+            ["firewall-cmd", "--info-zone=public"],
+            ["firewall-cmd", "--info-zone", "public"],
+            ["firewall-cmd", "--permanent", "--info-policy=wg0-forward"],
+            ["firewall-cmd", "--policy", "wg0-forward", "--info-policy", "wg0-forward"],
+            ["firewall-cmd", "--zone=public", "--query-masquerade"],
+            ["firewall-cmd", "--permanent", "--query-forward"],
+            ["firewall-cmd", "--query-panic"],
+            ["firewall-cmd", "--query-lockdown"],
+            ["firewall-cmd", "--zone=public", "--query-service=ssh"],
+            ["firewall-cmd", "--permanent", "--zone", "public", "--query-port", "51820/udp"],
+            [
+                "firewall-cmd",
+                "--permanent",
+                "--zone=public",
+                '--query-rich-rule=rule priority="-32768" port port="22" protocol="tcp" accept',
+            ],
+            [
+                "firewall-cmd",
+                "--zone",
+                "public",
+                "--query-rich-rule",
+                'rule priority="-32768" port port="22" protocol="tcp" accept',
+            ],
+        ]
+        for cmd in readonly_fw_cmds:
+            with self.subTest(readonly_cmd=cmd):
+                prev_calls = len(delegate.calls)
+                runner.run(cmd)
+                self.assertEqual(len(delegate.calls), prev_calls + 1)
+                self.assertEqual(runner.recorded_commands, [])
+
+        # Mutating, malformed, modifier-only, and strictly blocked commands are NEVER delegated.
+        blocked_cmds = [
+            ["firewall-cmd"],
+            ["firewall-cmd", "--permanent"],
+            ["firewall-cmd", "--permanent", "--zone=public"],
+            ["firewall-cmd", "--zone=public"],
+            ["firewall-cmd", "--policy", "wg0-forward"],
+            ["firewall-cmd", "--reload"],
+            ["firewall-cmd", "--complete-reload"],
+            ["firewall-cmd", "--runtime-to-permanent"],
+            ["firewall-cmd", "--check-config"],
+            ["firewall-cmd", "--direct", "--get-all-rules"],
+            ["firewall-cmd", "--offline", "--list-all"],
+            ["firewall-cmd", "--panic-on"],
+            ["firewall-cmd", "--panic-off"],
+            ["firewall-cmd", "--lockdown-on"],
+            ["firewall-cmd", "--lockdown-off"],
+            ["firewall-cmd", "--permanent", "--add-port=51820/udp"],
+            ["firewall-cmd", "--zone=public", "--add-rich-rule=rule family=ipv4 accept"],
+            ["firewall-cmd", "--remove-service=ssh"],
+            ["firewall-cmd", "--new-zone=wg0", "--permanent"],
+            ["firewall-cmd", "--delete-policy=wg0-fwd", "--permanent"],
+            ["firewall-cmd", "--set-default-zone=drop"],
+            ["firewall-cmd", "--change-interface=eth0", "--zone=drop"],
+            ["firewall-cmd", "--enable-panic"],
+            ["firewall-cmd", "--disable-panic"],
+            ["firewall-cmd", "--state", "--reload"],
+            ["firewall-cmd", "--state=1"],
+            ["firewall-cmd", "--list-all=1"],
+            ["firewall-cmd", "--permanent=1", "--state"],
+            ["firewall-cmd", "--zone=", "--state"],
+            ["firewall-cmd", "--zone", "--state"],
+            ["firewall-cmd", "--zone=-bad", "--state"],
+            ["firewall-cmd", "--get-zone-of-interface="],
+            ["firewall-cmd", "--get-zone-of-interface", "--state"],
+            ["firewall-cmd", "--info-zone=-bad"],
+            ["firewall-cmd", "--query-masquerade=yes"],
+            ["firewall-cmd", "--query-forward=1"],
+            ["firewall-cmd", "--query-service="],
+            ["firewall-cmd", "--query-service=--reload"],
+            ["firewall-cmd", "--query-service", "--add-service=http"],
+            ["firewall-cmd", "--state", ";", "id"],
+            ["firewall-cmd", "--list-all;id"],
+            ["firewall-cmd", "-q", "--state"],
+            ["firewall-cmd", "--unknown-flag"],
+            ["firewall-cmd", "public"],
+            ["firewall-offline-cmd", "--add-port=51820/udp"],
+            ["firewall-offline-cmd", "--list-all"],
+            ["restorecon", "-R", "/etc/wireguard"],
+            ["dnf", "install", "-y", "-q", "wireguard-tools"],
+            ["apt-get", "update", "-qq"],
+        ]
+        prev_delegate_calls = len(delegate.calls)
+        for cmd in blocked_cmds:
+            with self.subTest(blocked_cmd=cmd):
+                before_rec = len(runner.recorded_commands)
+                runner.run(cmd)
+                self.assertEqual(len(delegate.calls), prev_delegate_calls)
+                self.assertEqual(len(runner.recorded_commands), before_rec + 1)
+
+        # Custom readonly_prefixes=() blocks firewall-cmd and getenforce too.
+        custom_empty = DryRunCommandRunner(read_delegate=delegate, readonly_prefixes=())
+        custom_empty.run(["firewall-cmd", "--state"])
+        custom_empty.run(["getenforce"])
+        self.assertEqual(len(delegate.calls), prev_delegate_calls)
+        self.assertEqual(
+            custom_empty.recorded_commands,
+            ["[DRY-RUN] firewall-cmd --state", "[DRY-RUN] getenforce"],
+        )
+
+        # Custom readonly_prefixes=[("firewall-cmd",)] permits safe firewall-cmd but still blocks --reload.
+        custom_fw = DryRunCommandRunner(read_delegate=delegate, readonly_prefixes=[("firewall-cmd",)])
+        custom_fw.run(["firewall-cmd", "--zone=public", "--list-all"])
+        self.assertEqual(len(delegate.calls), prev_delegate_calls + 1)
+        custom_fw.run(["firewall-cmd", "--reload"])
+        self.assertEqual(len(delegate.calls), prev_delegate_calls + 1)
+        self.assertEqual(custom_fw.recorded_commands, ["[DRY-RUN] firewall-cmd --reload"])
+
 
 class TestSystemAdapterEnvironmentAndProbes(unittest.TestCase):
     def test_root_checks(self) -> None:
@@ -746,11 +924,27 @@ class TestSystemAdapterEnvironmentAndProbes(unittest.TestCase):
                 ('ID=ubuntu\nVERSION_ID="22.04"\n', ("ubuntu", "22.04", True)),
                 ("ID=Ubuntu\nVERSION_ID='24.04'\n", ("ubuntu", "24.04", True)),
                 ('# comment\nID=debian\nID_LIKE=debian\nVERSION_ID="12"\n', ("debian", "12", True)),
+                ('ID=debian\nVERSION_ID="12.5"\n', ("debian", "12.5", True)),
+                ('ID=rhel\nVERSION_ID="9"\n', ("rhel", "9", True)),
+                ('ID=rhel\nVERSION_ID="9.4"\n', ("rhel", "9.4", True)),
+                ('ID=rhel\nVERSION_ID="10.0"\n', ("rhel", "10.0", True)),
+                ('ID="rocky"\nVERSION_ID="9.3"\n', ("rocky", "9.3", True)),
+                ('ID=rocky\nVERSION_ID="10"\n', ("rocky", "10", True)),
+                ('ID=almalinux\nVERSION_ID="9.5"\n', ("almalinux", "9.5", True)),
+                ('ID=almalinux\nVERSION_ID="10.0"\n', ("almalinux", "10.0", True)),
+                ('ID=ol\nVERSION_ID="9.4"\n', ("ol", "9.4", True)),
+                ('ID=ol\nVERSION_ID="10"\n', ("ol", "10", True)),
+                ('ID=centos\nVERSION_ID="9"\n', ("centos", "9", True)),
+                ('ID=centos\nVERSION_ID="10"\n', ("centos", "10", True)),
+                ('ID=fedora\nVERSION_ID="40"\n', ("fedora", "40", True)),
+                ('ID=fedora\nVERSION_ID="41"\n', ("fedora", "41", True)),
+                ('ID=fedora\nVERSION_ID="42.1"\n', ("fedora", "42.1", True)),
             ]
             for content, expected in supported_cases:
-                paths.os_release.write_text(content, encoding="utf-8")
-                self.assertEqual(adapter.detect_os(), expected)
-                adapter.require_supported_os()
+                with self.subTest(supported=expected):
+                    paths.os_release.write_text(content, encoding="utf-8")
+                    self.assertEqual(adapter.detect_os(), expected)
+                    adapter.require_supported_os()
 
             # Symlinked os-release -> usr/lib/os-release (standard Debian/Ubuntu layout)
             usr_os_release = root / "usr/lib/os-release"
@@ -763,15 +957,34 @@ class TestSystemAdapterEnvironmentAndProbes(unittest.TestCase):
 
             unsupported_cases = [
                 ('ID=ubuntu\nVERSION_ID="20.04"\n', ("ubuntu", "20.04", False)),
+                ('ID=ubuntu\nVERSION_ID="22.04.1"\n', ("ubuntu", "22.04.1", False)),
                 ('ID=debian\nVERSION_ID="11"\n', ("debian", "11", False)),
-                ('ID="rocky"\nVERSION_ID="9.3"\n', ("rocky", "9.3", False)),
+                ('ID=debian\nVERSION_ID="13"\n', ("debian", "13", False)),
+                ('ID=rhel\nVERSION_ID="8"\n', ("rhel", "8", False)),
+                ('ID=rocky\nVERSION_ID="8.10"\n', ("rocky", "8.10", False)),
+                ('ID=almalinux\nVERSION_ID="8.9"\n', ("almalinux", "8.9", False)),
+                ('ID=ol\nVERSION_ID="8.10"\n', ("ol", "8.10", False)),
+                ('ID=centos\nVERSION_ID="8"\n', ("centos", "8", False)),
+                ('ID=rhel\nVERSION_ID="11"\n', ("rhel", "11", False)),
+                ('ID=fedora\nVERSION_ID="39"\n', ("fedora", "39", False)),
+                ('ID=fedora\nVERSION_ID="rawhide"\n', ("fedora", "rawhide", False)),
+                ('ID=fedora\nVERSION_ID="\uff14\uff10"\n', ("fedora", "\uff14\uff10", False)),
+                ('ID=fedora\nVERSION_ID="' + ("9" * 5000) + '"\n', ("fedora", "9" * 5000, False)),
+                ('ID=alpine\nVERSION_ID="3.19"\n', ("alpine", "3.19", False)),
+                ('ID=customel\nID_LIKE="rhel fedora"\nVERSION_ID="9"\n', ("customel", "9", False)),
             ]
             for content, expected in unsupported_cases:
-                paths.os_release.write_text(content, encoding="utf-8")
-                self.assertEqual(adapter.detect_os(), expected)
-                with self.assertRaises(WgEnvironmentError) as ctx_unsup:
-                    adapter.require_supported_os()
-                self.assertEqual(ctx_unsup.exception.exit_code, ExitCode.ENV_ERROR)
+                with self.subTest(unsupported=expected[0] + ":" + expected[1][:12]):
+                    paths.os_release.write_text(content, encoding="utf-8")
+                    self.assertEqual(adapter.detect_os(), expected)
+                    with self.assertRaises(WgEnvironmentError) as ctx_unsup:
+                        adapter.require_supported_os()
+                    self.assertEqual(ctx_unsup.exception.exit_code, ExitCode.ENV_ERROR)
+                    self.assertIn(
+                        "Supported OS: Ubuntu 22.04/24.04, Debian 12, "
+                        "RHEL/Rocky/AlmaLinux/Oracle Linux/CentOS Stream 9/10, Fedora 40+.",
+                        str(ctx_unsup.exception),
+                    )
 
             # Malformed lines, missing VERSION_ID, control chars, ANSI escapes, and non-ASCII os-release.
             paths.os_release.write_text(
@@ -922,97 +1135,449 @@ class TestSystemAdapterEnvironmentAndProbes(unittest.TestCase):
 
 
 class TestSystemAdapterPackagesSysctlAndServices(unittest.TestCase):
+    def test_get_os_family_helper_and_adapter_method(self) -> None:
+        for os_id, expected_family in (
+            ("ubuntu", "debian"),
+            ("Ubuntu", "debian"),
+            ("debian", "debian"),
+            ("rhel", "rhel"),
+            ("rocky", "rhel"),
+            ("almalinux", "rhel"),
+            ("ol", "rhel"),
+            ("centos", "rhel"),
+            ("fedora", "rhel"),
+            ("alpine", "unknown"),
+            ("", "unknown"),
+            ("ubuntu\n", "unknown"),
+        ):
+            with self.subTest(os_id=os_id):
+                self.assertEqual(get_os_family(os_id), expected_family)
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            paths = SystemPaths.under_root(root)
+            paths.os_release.parent.mkdir(parents=True, exist_ok=True)
+            adapter = SystemAdapter(runner=MockRunner(), paths=paths)
+            self.assertEqual(adapter.get_os_family(), "unknown")
+
+            paths.os_release.write_text('ID=rocky\nVERSION_ID="9.4"\n', encoding="utf-8")
+            self.assertEqual(adapter.get_os_family(), "rhel")
+
+            paths.os_release.write_text('ID=debian\nVERSION_ID="12"\n', encoding="utf-8")
+            self.assertEqual(adapter.get_os_family(), "debian")
+
     def test_install_packages_validation_dedup_stream_and_error(self) -> None:
-        runner = MockRunner(
-            responses={
-                ("apt-get", "update", "-qq"): CommandResult(("apt-get", "update", "-qq"), 0, "Hit:1\n", ""),
-                ("apt-get", "install", "-y", "-qq", "wireguard-tools", "qrencode"): CommandResult(
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            paths = SystemPaths.under_root(root)
+            paths.os_release.parent.mkdir(parents=True, exist_ok=True)
+            paths.os_release.write_text('ID=ubuntu\nVERSION_ID="24.04"\n', encoding="utf-8")
+
+            runner = MockRunner(
+                responses={
+                    ("apt-get", "update", "-qq"): CommandResult(("apt-get", "update", "-qq"), 0, "Hit:1\n", ""),
+                    ("apt-get", "install", "-y", "-qq", "wireguard-tools", "qrencode"): CommandResult(
+                        ("apt-get", "install", "-y", "-qq", "wireguard-tools", "qrencode"),
+                        0,
+                        "Setting up wireguard-tools...\n",
+                        "",
+                    ),
+                }
+            )
+            adapter = SystemAdapter(runner=runner, paths=paths, geteuid=lambda: 0)
+
+            # Empty package sequence is a no-op
+            adapter.install_packages([])
+            self.assertEqual(runner.calls, [])
+
+            # Invalid package names rejected
+            for bad in ([""], ["-bad"], ["wireguard;rm"], ["pkg\nname"], "wireguard-tools"):
+                with self.subTest(bad=bad):
+                    with self.assertRaises(ValidationError):
+                        adapter.install_packages(bad)  # type: ignore[arg-type]
+
+            # Invalid explicit os_id rejected
+            for bad_os in ("ubuntu\n", "rhel\x00", 123):
+                with self.subTest(bad_os=bad_os):
+                    with self.assertRaises(ValidationError):
+                        adapter.install_packages(["wireguard-tools"], os_id=bad_os)  # type: ignore[arg-type]
+
+            # Non-root fails immediately with WgEnvironmentError (Exit 3) and zero runner calls.
+            nonroot_runner = MockRunner()
+            nonroot_adapter = SystemAdapter(runner=nonroot_runner, paths=paths, geteuid=lambda: 1000)
+            nonroot_adapter.install_packages([])
+            with self.assertRaises(WgEnvironmentError) as nonroot_ctx:
+                nonroot_adapter.install_packages(["wireguard-tools"], stderr=io.StringIO())
+            self.assertEqual(nonroot_ctx.exception.exit_code, ExitCode.ENV_ERROR)
+            self.assertEqual(nonroot_runner.calls, [])
+
+            err_stream = io.StringIO()
+            real_stdout = io.StringIO()
+            with mock.patch("sys.stdout", real_stdout):
+                adapter.install_packages(["wireguard-tools", "qrencode", "wireguard-tools"], stderr=err_stream)
+
+            self.assertEqual(real_stdout.getvalue(), "")
+            self.assertIn("Hit:1\n", err_stream.getvalue())
+            self.assertIn("Setting up wireguard-tools...\n", err_stream.getvalue())
+            self.assertEqual(
+                [c.args for c in runner.calls],
+                [
+                    ("apt-get", "update", "-qq"),
                     ("apt-get", "install", "-y", "-qq", "wireguard-tools", "qrencode"),
-                    0,
-                    "Setting up wireguard-tools...\n",
-                    "",
-                ),
-            }
-        )
-        adapter = SystemAdapter(runner=runner, geteuid=lambda: 0)
-
-        # Empty package sequence is a no-op
-        adapter.install_packages([])
-        self.assertEqual(runner.calls, [])
-
-        # Invalid package names rejected
-        for bad in ([""], ["-bad"], ["wireguard;rm"], ["pkg\nname"], "wireguard-tools"):
-            with self.subTest(bad=bad):
-                with self.assertRaises(ValidationError):
-                    adapter.install_packages(bad)  # type: ignore[arg-type]
-
-        # Non-root fails immediately with WgEnvironmentError (Exit 3) and zero runner calls.
-        nonroot_runner = MockRunner()
-        nonroot_adapter = SystemAdapter(runner=nonroot_runner, geteuid=lambda: 1000)
-        nonroot_adapter.install_packages([])
-        with self.assertRaises(WgEnvironmentError) as nonroot_ctx:
-            nonroot_adapter.install_packages(["wireguard-tools"], stderr=io.StringIO())
-        self.assertEqual(nonroot_ctx.exception.exit_code, ExitCode.ENV_ERROR)
-        self.assertEqual(nonroot_runner.calls, [])
-
-        err_stream = io.StringIO()
-        real_stdout = io.StringIO()
-        with mock.patch("sys.stdout", real_stdout):
-            adapter.install_packages(["wireguard-tools", "qrencode", "wireguard-tools"], stderr=err_stream)
-
-        self.assertEqual(real_stdout.getvalue(), "")
-        self.assertIn("Hit:1\n", err_stream.getvalue())
-        self.assertIn("Setting up wireguard-tools...\n", err_stream.getvalue())
-        self.assertEqual(
-            [c.args for c in runner.calls],
-            [
-                ("apt-get", "update", "-qq"),
-                ("apt-get", "install", "-y", "-qq", "wireguard-tools", "qrencode"),
-            ],
-        )
-        for call in runner.calls:
-            self.assertIsNone(call.input_text)
-            self.assertEqual(call.env, {"DEBIAN_FRONTEND": "noninteractive", "LC_ALL": "C"})
-            self.assertIs(call.stream_to_stderr, err_stream)
-
-        # apt-get update failure raises WgEnvironmentError (Exit 3)
-        failing_runner = MockRunner(
-            responses={
-                ("apt-get", "update", "-qq"): CommandResult(("apt-get", "update", "-qq"), 100, "", "E: Lock"),
-            }
-        )
-        with self.assertRaises(WgEnvironmentError) as ctx:
-            SystemAdapter(runner=failing_runner, geteuid=lambda: 0).install_packages(
-                ["wireguard-tools"], stderr=io.StringIO()
+                ],
             )
-        self.assertEqual(ctx.exception.exit_code, ExitCode.ENV_ERROR)
+            for call in runner.calls:
+                self.assertIsNone(call.input_text)
+                self.assertEqual(call.env, {"DEBIAN_FRONTEND": "noninteractive", "LC_ALL": "C"})
+                self.assertIs(call.stream_to_stderr, err_stream)
 
-        # apt-get install failure raises WgEnvironmentError (Exit 3)
-        install_fail_runner = MockRunner(
-            responses={
-                ("apt-get", "update", "-qq"): CommandResult(("apt-get", "update", "-qq"), 0, "", ""),
-                ("apt-get", "install", "-y", "-qq", "wireguard-tools"): CommandResult(
-                    ("apt-get", "install", "-y", "-qq", "wireguard-tools"), 100, "", "E: Unable to locate package"
-                ),
-            }
-        )
-        with self.assertRaises(WgEnvironmentError) as install_ctx:
-            SystemAdapter(runner=install_fail_runner, geteuid=lambda: 0).install_packages(
-                ["wireguard-tools"], stderr=io.StringIO()
+            # apt-get update failure raises WgEnvironmentError (Exit 3)
+            failing_runner = MockRunner(
+                responses={
+                    ("apt-get", "update", "-qq"): CommandResult(("apt-get", "update", "-qq"), 100, "", "E: Lock"),
+                }
             )
-        self.assertEqual(install_ctx.exception.exit_code, ExitCode.ENV_ERROR)
+            with self.assertRaises(WgEnvironmentError) as ctx:
+                SystemAdapter(runner=failing_runner, paths=paths, geteuid=lambda: 0).install_packages(
+                    ["wireguard-tools"], stderr=io.StringIO()
+                )
+            self.assertEqual(ctx.exception.exit_code, ExitCode.ENV_ERROR)
 
-        # Missing apt-get (FileNotFoundError) maps to WgEnvironmentError (Exit 3)
-        def raise_no_apt(*_args: object, **_kwargs: object) -> subprocess.CompletedProcess[str]:
-            raise FileNotFoundError("apt-get")
+            # apt-get install failure raises WgEnvironmentError (Exit 3)
+            install_fail_runner = MockRunner(
+                responses={
+                    ("apt-get", "update", "-qq"): CommandResult(("apt-get", "update", "-qq"), 0, "", ""),
+                    ("apt-get", "install", "-y", "-qq", "wireguard-tools"): CommandResult(
+                        ("apt-get", "install", "-y", "-qq", "wireguard-tools"), 100, "", "E: Unable to locate package"
+                    ),
+                }
+            )
+            with self.assertRaises(WgEnvironmentError) as install_ctx:
+                SystemAdapter(runner=install_fail_runner, paths=paths, geteuid=lambda: 0).install_packages(
+                    ["wireguard-tools"], stderr=io.StringIO()
+                )
+            self.assertEqual(install_ctx.exception.exit_code, ExitCode.ENV_ERROR)
 
-        missing_apt_adapter = SystemAdapter(
-            runner=SubprocessCommandRunner(subprocess_run=raise_no_apt),
-            geteuid=lambda: 0,
-        )
-        with self.assertRaises(WgEnvironmentError) as missing_apt_ctx:
-            missing_apt_adapter.install_packages(["wireguard-tools"], stderr=io.StringIO())
-        self.assertEqual(missing_apt_ctx.exception.exit_code, ExitCode.ENV_ERROR)
+            # Missing apt-get (FileNotFoundError) maps to WgEnvironmentError (Exit 3)
+            def raise_no_apt(*_args: object, **_kwargs: object) -> subprocess.CompletedProcess[str]:
+                raise FileNotFoundError("apt-get")
+
+            missing_apt_adapter = SystemAdapter(
+                runner=SubprocessCommandRunner(subprocess_run=raise_no_apt),
+                paths=paths,
+                geteuid=lambda: 0,
+            )
+            with self.assertRaises(WgEnvironmentError) as missing_apt_ctx:
+                missing_apt_adapter.install_packages(["wireguard-tools"], stderr=io.StringIO())
+            self.assertEqual(missing_apt_ctx.exception.exit_code, ExitCode.ENV_ERROR)
+
+    def test_install_packages_dnf_and_conservative_epel_policy(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            paths = SystemPaths.under_root(root)
+            paths.os_release.parent.mkdir(parents=True, exist_ok=True)
+
+            # 1) RHEL clones & Fedora success paths use dnf install -y -q with LC_ALL=C and stderr isolation.
+            for os_id, os_ver in (("rocky", "9.4"), ("rhel", "9.4"), ("ol", "10"), ("fedora", "41")):
+                with self.subTest(success_os=os_id):
+                    paths.os_release.write_text(f'ID={os_id}\nVERSION_ID="{os_ver}"\n', encoding="utf-8")
+                    runner = MockRunner(
+                        responses={
+                            ("dnf", "install", "-y", "-q", "wireguard-tools", "qrencode"): CommandResult(
+                                ("dnf", "install", "-y", "-q", "wireguard-tools", "qrencode"),
+                                0,
+                                "Complete!\n",
+                                "",
+                            ),
+                        }
+                    )
+                    err_buf = io.StringIO()
+                    out_buf = io.StringIO()
+                    adapter = SystemAdapter(runner=runner, paths=paths, geteuid=lambda: 0)
+                    with mock.patch("sys.stdout", out_buf):
+                        adapter.install_packages(["wireguard-tools", "qrencode", "wireguard-tools"], stderr=err_buf)
+                    self.assertEqual(out_buf.getvalue(), "")
+                    self.assertIn("Complete!\n", err_buf.getvalue())
+                    self.assertEqual(len(runner.calls), 1)
+                    call = runner.calls[0]
+                    self.assertEqual(call.args, ("dnf", "install", "-y", "-q", "wireguard-tools", "qrencode"))
+                    self.assertEqual(call.env, {"LC_ALL": "C"})
+                    self.assertIsNone(call.input_text)
+                    self.assertIs(call.stream_to_stderr, err_buf)
+
+            # 2) RHEL/clones failure: conservative EPEL/CRB guidance on stderr, Exit 3, zero repo-enable commands.
+            clone_expectations = [
+                ("rhel", "9.4", "subscription-manager repos --enable codeready-builder-for-rhel-9"),
+                ("rocky", "9.4", "dnf config-manager --set-enabled crb"),
+                ("almalinux", "10.0", "dnf config-manager --set-enabled crb"),
+                ("centos", "9", "dnf config-manager --set-enabled crb"),
+                ("ol", "9.4", "ol9_codeready_builder"),
+                ("ol", "10", "oracle-epel-release-el10"),
+            ]
+            for os_id, os_ver, expected_hint in clone_expectations:
+                with self.subTest(clone_fail=f"{os_id}-{os_ver}"):
+                    paths.os_release.write_text(f'ID={os_id}\nVERSION_ID="{os_ver}"\n', encoding="utf-8")
+                    fail_runner = MockRunner(
+                        responses={
+                            ("dnf", "install", "-y", "-q", "wireguard-tools"): CommandResult(
+                                ("dnf", "install", "-y", "-q", "wireguard-tools"),
+                                1,
+                                "",
+                                "No match for argument: wireguard-tools",
+                            ),
+                        }
+                    )
+                    err_buf = io.StringIO()
+                    adapter = SystemAdapter(runner=fail_runner, paths=paths, geteuid=lambda: 0)
+                    with self.assertRaises(WgEnvironmentError) as ctx:
+                        adapter.install_packages(["wireguard-tools"], stderr=err_buf)
+                    self.assertEqual(ctx.exception.exit_code, ExitCode.ENV_ERROR)
+                    self.assertEqual([c.args for c in fail_runner.calls], [("dnf", "install", "-y", "-q", "wireguard-tools")])
+                    guidance = err_buf.getvalue()
+                    self.assertTrue(guidance.isascii())
+                    self.assertIn(expected_hint, guidance)
+                    self.assertIn("EPEL", guidance)
+                    self.assertIn("CRB", guidance)
+                    self.assertIn("EPEL", str(ctx.exception))
+                    self.assertIn("CRB", str(ctx.exception))
+
+            # 3) Explicit os_id override on RHEL clone falls back to <9|10>.
+            paths.os_release.write_text('ID=ubuntu\nVERSION_ID="24.04"\n', encoding="utf-8")
+            override_runner = MockRunner(
+                responses={
+                    ("dnf", "install", "-y", "-q", "qrencode"): CommandResult(
+                        ("dnf", "install", "-y", "-q", "qrencode"), 1, "", "Error: Unable to find a match"
+                    ),
+                }
+            )
+            err_override = io.StringIO()
+            with self.assertRaises(WgEnvironmentError):
+                SystemAdapter(runner=override_runner, paths=paths, geteuid=lambda: 0).install_packages(
+                    ["qrencode"], stderr=err_override, os_id="rhel"
+                )
+            self.assertIn("<9|10>", err_override.getvalue())
+
+            # 4) Fedora failure: omit ALL EPEL/CRB mentions from both stderr and exception.
+            paths.os_release.write_text('ID=fedora\nVERSION_ID="41"\n', encoding="utf-8")
+            fed_runner = MockRunner(
+                responses={
+                    ("dnf", "install", "-y", "-q", "wireguard-tools"): CommandResult(
+                        ("dnf", "install", "-y", "-q", "wireguard-tools"), 1, "", "Metadata download failed"
+                    ),
+                }
+            )
+            fed_err = io.StringIO()
+            with self.assertRaises(WgEnvironmentError) as fed_ctx:
+                SystemAdapter(runner=fed_runner, paths=paths, geteuid=lambda: 0).install_packages(
+                    ["wireguard-tools"], stderr=fed_err
+                )
+            self.assertEqual(fed_ctx.exception.exit_code, ExitCode.ENV_ERROR)
+            self.assertNotIn("epel", fed_err.getvalue().lower())
+            self.assertNotIn("crb", fed_err.getvalue().lower())
+            self.assertNotIn("epel", str(fed_ctx.exception).lower())
+            self.assertNotIn("crb", str(fed_ctx.exception).lower())
+
+            # 5) Missing dnf binary maps to WgEnvironmentError (Exit 3).
+            def raise_no_dnf(*_args: object, **_kwargs: object) -> subprocess.CompletedProcess[str]:
+                raise FileNotFoundError("dnf")
+
+            missing_dnf_adapter = SystemAdapter(
+                runner=SubprocessCommandRunner(subprocess_run=raise_no_dnf),
+                paths=paths,
+                geteuid=lambda: 0,
+            )
+            with self.assertRaises(WgEnvironmentError) as missing_dnf_ctx:
+                missing_dnf_adapter.install_packages(["wireguard-tools"], stderr=io.StringIO())
+            self.assertEqual(missing_dnf_ctx.exception.exit_code, ExitCode.ENV_ERROR)
+
+            # 6) Unknown OS fails with WgEnvironmentError (Exit 3) without running any command.
+            paths.os_release.write_text('ID=alpine\nVERSION_ID="3.19"\n', encoding="utf-8")
+            unk_runner = MockRunner()
+            with self.assertRaises(WgEnvironmentError) as unk_ctx:
+                SystemAdapter(runner=unk_runner, paths=paths, geteuid=lambda: 0).install_packages(
+                    ["wireguard-tools"], stderr=io.StringIO()
+                )
+            self.assertEqual(unk_ctx.exception.exit_code, ExitCode.ENV_ERROR)
+            self.assertEqual(unk_runner.calls, [])
+
+    def test_selinux_detection_and_restore_context(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            paths = SystemPaths.under_root(root)
+
+            # 1) is_selinux_enabled via getenforce (Enforcing/Permissive -> True, Disabled -> False)
+            for out, expected in (("Enforcing\n", True), ("Permissive\n", True), ("Disabled\n", False)):
+                runner = MockRunner(
+                    responses={("getenforce",): CommandResult(("getenforce",), 0, out, "")}
+                )
+                adapter = SystemAdapter(runner=runner, paths=paths)
+                self.assertEqual(adapter.is_selinux_enabled(), expected)
+                self.assertEqual(runner.calls[0].env, {"LC_ALL": "C"})
+
+            # 2) Fallback to sysfs selinux_enforce when getenforce is missing/fails
+            paths.selinux_enforce.parent.mkdir(parents=True, exist_ok=True)
+            missing_getenforce = MockRunner(
+                responses={("getenforce",): WgEnvironmentError("getenforce missing")}
+            )
+            fallback_adapter = SystemAdapter(runner=missing_getenforce, paths=paths)
+            self.assertFalse(fallback_adapter.is_selinux_enabled())
+
+            paths.selinux_enforce.write_text("1\n", encoding="utf-8")
+            self.assertTrue(fallback_adapter.is_selinux_enabled())
+            paths.selinux_enforce.write_text("0\n", encoding="utf-8")
+            self.assertTrue(fallback_adapter.is_selinux_enabled())
+            paths.selinux_enforce.write_text("invalid\n", encoding="utf-8")
+            self.assertFalse(fallback_adapter.is_selinux_enabled())
+
+            # ExecutionError from getenforce also falls back to selinux_enforce
+            exec_err_getenforce = MockRunner(
+                responses={("getenforce",): ExecutionError("getenforce timed out")},
+                which_map={"restorecon": "/usr/sbin/restorecon"},
+            )
+            exec_err_adapter = SystemAdapter(runner=exec_err_getenforce, paths=paths)
+            paths.selinux_enforce.write_text("1\n", encoding="utf-8")
+            self.assertTrue(exec_err_adapter.is_selinux_enabled())
+            paths.selinux_enforce.unlink()
+            self.assertFalse(exec_err_adapter.is_selinux_enabled())
+
+            # 3) restore_selinux_context skips immediately when system_mode=False or DryRunCommandRunner
+            real_file = root / "etc/wireguard/wg0.conf"
+            real_file.parent.mkdir(parents=True, exist_ok=True)
+            real_file.write_text("[Interface]\n", encoding="utf-8")
+            symlink_file = root / "etc/wireguard/wg0-link.conf"
+            os.symlink(real_file, symlink_file)
+
+            live_runner = MockRunner(
+                responses={("getenforce",): CommandResult(("getenforce",), 0, "Enforcing\n", "")},
+                which_map={"restorecon": "/usr/sbin/restorecon"},
+                default_returncode=0,
+            )
+            live_adapter = SystemAdapter(runner=live_runner, paths=paths)
+
+            self.assertFalse(live_adapter.restore_selinux_context([real_file], system_mode=False))
+            self.assertEqual(live_runner.calls, [])
+
+            dry_runner = DryRunCommandRunner(read_delegate=live_runner)
+            dry_adapter = SystemAdapter(runner=dry_runner, paths=paths)
+            self.assertFalse(dry_adapter.restore_selinux_context([real_file], system_mode=True))
+            self.assertEqual(dry_runner.recorded_commands, [])
+            self.assertEqual(live_runner.calls, [])
+
+            # 4) ValidationError on invalid targets
+            for bad_targets in (
+                123,
+                b"/etc/wireguard",
+                {real_file},
+                [""],
+                ["   "],
+                ["/etc/wireguard\n"],
+                ["-R"],
+                [123],
+            ):
+                with self.subTest(bad_targets=bad_targets):
+                    with self.assertRaises(ValidationError):
+                        live_adapter.restore_selinux_context(bad_targets)  # type: ignore[arg-type]
+
+            # 5) Empty/missing/symlink-only paths return False without running getenforce/restorecon
+            self.assertFalse(live_adapter.restore_selinux_context([]))
+            self.assertFalse(live_adapter.restore_selinux_context([root / "does-not-exist", symlink_file]))
+            self.assertEqual(live_runner.calls, [])
+
+            # 6) Disabled SELinux or missing restorecon returns False without running restorecon
+            disabled_runner = MockRunner(
+                responses={("getenforce",): CommandResult(("getenforce",), 0, "Disabled\n", "")},
+                which_map={"restorecon": "/usr/sbin/restorecon"},
+            )
+            self.assertFalse(SystemAdapter(runner=disabled_runner, paths=paths).restore_selinux_context(real_file))
+            self.assertEqual([c.args for c in disabled_runner.calls], [("getenforce",)])
+
+            no_restorecon_runner = MockRunner(
+                responses={("getenforce",): CommandResult(("getenforce",), 0, "Enforcing\n", "")},
+                which_map={"restorecon": None},
+            )
+            self.assertFalse(SystemAdapter(runner=no_restorecon_runner, paths=paths).restore_selinux_context(real_file))
+            self.assertEqual([c.args for c in no_restorecon_runner.calls], [("getenforce",)])
+
+            # 7) Deduplicates, filters symlinks/missing, supports recursive=True/False
+            live_runner.calls.clear()
+            ok_res = live_adapter.restore_selinux_context(
+                [real_file, str(real_file), symlink_file, root / "missing.conf"],
+                recursive=True,
+                stderr=io.StringIO(),
+            )
+            self.assertTrue(ok_res)
+            self.assertEqual(
+                [c.args for c in live_runner.calls],
+                [
+                    ("getenforce",),
+                    ("restorecon", "-R", str(real_file)),
+                ],
+            )
+            self.assertEqual(live_runner.calls[1].env, {"LC_ALL": "C"})
+
+            # 8) Non-zero returncode and raised exceptions emit sanitized pure 7-bit ASCII [WARN] without raising
+            fail_rc_runner = MockRunner(
+                responses={
+                    ("getenforce",): CommandResult(("getenforce",), 0, "Enforcing\n", ""),
+                    ("restorecon", str(real_file)): CommandResult(
+                        ("restorecon", str(real_file)),
+                        1,
+                        "",
+                        "\x1b[31mrestorecon: fail \ud55c\uae00\x1b[0m\n",
+                    ),
+                },
+                which_map={"restorecon": "/usr/sbin/restorecon"},
+            )
+            warn_buf = io.StringIO()
+            self.assertFalse(
+                SystemAdapter(runner=fail_rc_runner, paths=paths).restore_selinux_context(
+                    real_file, stderr=warn_buf
+                )
+            )
+            warn_msg = warn_buf.getvalue()
+            self.assertTrue(warn_msg.isascii())
+            self.assertIn("[WARN]", warn_msg)
+            self.assertNotIn("\x1b", warn_msg)
+
+            exc_runner = MockRunner(
+                responses={
+                    ("getenforce",): CommandResult(("getenforce",), 0, "Enforcing\n", ""),
+                    ("restorecon", str(real_file)): ExecutionError("boom \ud55c\uae00"),
+                },
+                which_map={"restorecon": "/usr/sbin/restorecon"},
+            )
+            warn_exc_buf = io.StringIO()
+            self.assertFalse(
+                SystemAdapter(runner=exc_runner, paths=paths).restore_selinux_context(
+                    real_file, stderr=warn_exc_buf
+                )
+            )
+            warn_exc_msg = warn_exc_buf.getvalue()
+            self.assertTrue(warn_exc_msg.isascii())
+            self.assertIn("[WARN]", warn_exc_msg)
+
+            # restore_selinux_context remains non-raising when getenforce raises ExecutionError
+            getenforce_exec_err_runner = MockRunner(
+                responses={("getenforce",): ExecutionError("getenforce timed out")},
+                which_map={"restorecon": "/usr/sbin/restorecon"},
+                default_returncode=0,
+            )
+            warn_getenforce_buf = io.StringIO()
+            self.assertFalse(
+                SystemAdapter(runner=getenforce_exec_err_runner, paths=paths).restore_selinux_context(
+                    real_file, stderr=warn_getenforce_buf
+                )
+            )
+            # Also non-raising if is_selinux_enabled() itself raises ExecutionError
+            with mock.patch.object(
+                live_adapter, "is_selinux_enabled", side_effect=ExecutionError("probe failed")
+            ):
+                warn_probe_buf = io.StringIO()
+                self.assertFalse(
+                    live_adapter.restore_selinux_context(real_file, stderr=warn_probe_buf)
+                )
+                self.assertTrue(warn_probe_buf.getvalue().isascii())
+                self.assertIn("[WARN]", warn_probe_buf.getvalue())
 
     def test_safe_file_helpers_block_symlinks_dirs_and_fifos(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:

@@ -831,12 +831,15 @@ def _parse_socket_unit_file(path: Path, ports: list[int]) -> bool:
     return True
 
 
-def _collect_socket_unit_and_dropin_ports(paths: SystemPaths) -> tuple[list[int], bool, bool]:
-    """Read the first non-masked ssh.socket unit and merge ssh.socket.d/*.conf drop-ins."""
+def _collect_socket_unit_and_dropin_ports(
+    unit_paths: tuple[Path, ...],
+    dropin_dir: Path,
+) -> tuple[list[int], bool, bool]:
+    """Read the first non-masked socket unit and merge its .d/*.conf drop-ins."""
     unit_masked = False
     unit_ports: list[int] = []
 
-    for unit_path in paths.ssh_socket_units:
+    for unit_path in unit_paths:
         if unit_path.exists() or unit_path.is_symlink():
             if _is_systemd_masked(unit_path):
                 unit_masked = True
@@ -848,8 +851,8 @@ def _collect_socket_unit_and_dropin_ports(paths: SystemPaths) -> tuple[list[int]
         return [], True, False
 
     has_dropins = False
-    if paths.ssh_socket_d.is_dir():
-        for dropin_path in sorted(paths.ssh_socket_d.glob("*.conf"), key=lambda p: str(p)):
+    if dropin_dir.is_dir():
+        for dropin_path in sorted(dropin_dir.glob("*.conf"), key=lambda p: str(p)):
             if _is_systemd_masked(dropin_path):
                 continue
             if _parse_socket_unit_file(dropin_path, unit_ports):
@@ -858,18 +861,21 @@ def _collect_socket_unit_and_dropin_ports(paths: SystemPaths) -> tuple[list[int]
     return unit_ports, False, has_dropins
 
 
-def _detect_ssh_socket_ports(
+def _detect_socket_unit(
     runner: CommandRunner,
-    paths: SystemPaths,
+    unit_name: str,
+    unit_paths: tuple[Path, ...],
+    dropin_dir: Path,
+    wants_path: Path,
     warnings: list[str],
 ) -> tuple[list[int], bool]:
-    """Detect systemd ssh.socket activation state and listening ports (Source B)."""
+    """Detect activation state and listening ports for a single systemd socket unit."""
     res = _run_readonly_probe(
         runner,
         [
             "systemctl",
             "show",
-            "ssh.socket",
+            unit_name,
             "-p",
             "ActiveState",
             "-p",
@@ -881,7 +887,7 @@ def _detect_ssh_socket_ports(
 
     listen_ports: set[int] = set()
     query_conclusive = False
-    ssh_socket_active = False
+    socket_active = False
 
     if res is not None:
         active_state = ""
@@ -903,10 +909,10 @@ def _detect_ssh_socket_ports(
 
         if active_state or unit_file_state:
             query_conclusive = True
-            ssh_socket_active = (
+            socket_active = (
                 active_state == "active" or unit_file_state in _ACTIVE_UNIT_FILE_STATES
             )
-            if not ssh_socket_active:
+            if not socket_active:
                 return [], False
 
             for listen_val in raw_listens:
@@ -914,24 +920,54 @@ def _detect_ssh_socket_ports(
                 if port is not None:
                     listen_ports.add(port)
 
-    unit_ports, unit_masked, has_dropins = _collect_socket_unit_and_dropin_ports(paths)
+    unit_ports, unit_masked, has_dropins = _collect_socket_unit_and_dropin_ports(
+        unit_paths,
+        dropin_dir,
+    )
 
     if not query_conclusive:
         if res is None:
-            warnings.append("Unable to query 'systemctl show ssh.socket'; using disk fallback.")
+            warnings.append(f"Unable to query 'systemctl show {unit_name}'; using disk fallback.")
         if unit_masked:
             return [], False
-        wants_path = paths.sockets_target_wants_ssh
         has_non_masked_wants = (
             (wants_path.exists() or wants_path.is_symlink())
             and not _is_systemd_masked(wants_path)
         )
-        ssh_socket_active = has_dropins or has_non_masked_wants
-        if not ssh_socket_active:
+        socket_active = has_dropins or has_non_masked_wants
+        if not socket_active:
             return [], False
 
     combined = listen_ports | set(unit_ports)
     return sorted(combined), True
+
+
+def _detect_ssh_socket_ports(
+    runner: CommandRunner,
+    paths: SystemPaths,
+    warnings: list[str],
+) -> tuple[list[int], bool]:
+    """Detect systemd ssh.socket and sshd.socket activation states and listening ports (Source B)."""
+    union_ports: set[int] = set()
+    any_active = False
+
+    for unit_name, unit_paths, dropin_dir, wants_path in (
+        ("ssh.socket", paths.ssh_socket_units, paths.ssh_socket_d, paths.sockets_target_wants_ssh),
+        ("sshd.socket", paths.sshd_socket_units, paths.sshd_socket_d, paths.sockets_target_wants_sshd),
+    ):
+        ports, active = _detect_socket_unit(
+            runner,
+            unit_name,
+            unit_paths,
+            dropin_dir,
+            wants_path,
+            warnings,
+        )
+        if active:
+            any_active = True
+            union_ports.update(ports)
+
+    return sorted(union_ports), any_active
 
 
 def _detect_ss_ports(runner: CommandRunner, warnings: list[str]) -> list[int]:
@@ -978,7 +1014,7 @@ def detect_ssh_ports(
     *,
     environ: Mapping[str, str] | None = None,
 ) -> SSHDetectionResult:
-    """Discover SSH ports across sshd_config, ssh.socket, ss -tlnp, and SSH_CONNECTION."""
+    """Discover SSH ports across sshd_config, ssh.socket/sshd.socket, ss -tlnp, and SSH_CONNECTION."""
     warnings: list[str] = []
 
     config_ports, sshd_config_readable = _detect_sshd_config_ports(paths, warnings)

@@ -938,6 +938,17 @@ class TestMultiSourceSshPortDetection(unittest.TestCase):
                         "-p",
                         "Listen",
                     ): CommandResult((), 0, "ActiveState=inactive\nUnitFileState=disabled\n", ""),
+                    (
+                        "systemctl",
+                        "show",
+                        "sshd.socket",
+                        "-p",
+                        "ActiveState",
+                        "-p",
+                        "UnitFileState",
+                        "-p",
+                        "Listen",
+                    ): CommandResult((), 0, "ActiveState=inactive\nUnitFileState=disabled\n", ""),
                     ("ss", "-tlnp"): CommandResult((), 0, "", ""),
                 }
             )
@@ -947,9 +958,10 @@ class TestMultiSourceSshPortDetection(unittest.TestCase):
 
             systemctl_calls = [c for c in runner.calls if c.args[0] == "systemctl"]
             ss_calls = [c for c in runner.calls if c.args[0] == "ss"]
-            self.assertEqual(len(systemctl_calls), 1)
+            self.assertEqual(len(systemctl_calls), 2)
             self.assertEqual(len(ss_calls), 1)
             self.assertEqual(systemctl_calls[0].env, {"LC_ALL": "C"})
+            self.assertEqual(systemctl_calls[1].env, {"LC_ALL": "C"})
             self.assertEqual(ss_calls[0].env, {"LC_ALL": "C"})
 
             # Malformed SSH_CONNECTION values must safely yield empty env_ports
@@ -967,6 +979,287 @@ class TestMultiSourceSshPortDetection(unittest.TestCase):
                         environ={"SSH_CONNECTION": bad_conn},
                     )
                     self.assertEqual(res_bad.env_ports, [])
+
+    def test_rhel_fedora_sshd_socket_active_dropin_reset_inactive_and_disk_fallback(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            paths = SystemPaths.under_root(root)
+            paths.sshd_config.parent.mkdir(parents=True, exist_ok=True)
+            paths.sshd_config.write_text("# Port 22\n", encoding="utf-8")
+
+            # Create sshd_socket_units[1] and [2]; only first existing non-masked ([1]) may load.
+            paths.sshd_socket_units[1].parent.mkdir(parents=True, exist_ok=True)
+            paths.sshd_socket_units[1].write_text("[Socket]\nListenStream=22\n", encoding="utf-8")
+            paths.sshd_socket_units[2].parent.mkdir(parents=True, exist_ok=True)
+            paths.sshd_socket_units[2].write_text("[Socket]\nListenStream=2299\n", encoding="utf-8")
+
+            # Drop-in resets ListenStream= then sets 2222
+            paths.sshd_socket_d.mkdir(parents=True, exist_ok=True)
+            (paths.sshd_socket_d / "override.conf").write_text(
+                "[Socket]\nListenStream=\nListenStream=2222\n",
+                encoding="utf-8",
+            )
+
+            systemctl_out = "\n".join(
+                [
+                    "ActiveState=active",
+                    "UnitFileState=enabled",
+                    "Listen=[::]:2222 (Stream)",
+                    "Listen=0.0.0.0:2222 (Stream)",
+                    "Listen=/run/sshd.sock (Stream)",
+                    "Listen=@sshd_abstract (Stream)",
+                ]
+            )
+            runner = MockRunner(
+                responses={
+                    (
+                        "systemctl",
+                        "show",
+                        "ssh.socket",
+                        "-p",
+                        "ActiveState",
+                        "-p",
+                        "UnitFileState",
+                        "-p",
+                        "Listen",
+                    ): CommandResult((), 1, "", ""),
+                    (
+                        "systemctl",
+                        "show",
+                        "sshd.socket",
+                        "-p",
+                        "ActiveState",
+                        "-p",
+                        "UnitFileState",
+                        "-p",
+                        "Listen",
+                    ): CommandResult((), 0, systemctl_out, ""),
+                    ("ss", "-tlnp"): CommandResult((), 0, "", ""),
+                }
+            )
+            res = detect_ssh_ports(runner, paths, environ={})
+            self.assertTrue(res.sshd_config_readable)
+            self.assertTrue(res.ssh_socket_active)
+            self.assertFalse(res.used_default_22)
+            self.assertEqual(res.socket_ports, [2222])
+            self.assertEqual(res.ports, [2222])
+
+            # Without drop-in & Listen=, unit[1] takes precedence over unit[2].
+            (paths.sshd_socket_d / "override.conf").unlink()
+            runner_no_listen = MockRunner(
+                responses={
+                    (
+                        "systemctl",
+                        "show",
+                        "sshd.socket",
+                        "-p",
+                        "ActiveState",
+                        "-p",
+                        "UnitFileState",
+                        "-p",
+                        "Listen",
+                    ): CommandResult((), 0, "ActiveState=active\nUnitFileState=enabled\n", ""),
+                },
+                default_returncode=1,
+            )
+            res2 = detect_ssh_ports(runner_no_listen, paths, environ={})
+            self.assertTrue(res2.ssh_socket_active)
+            self.assertEqual(res2.socket_ports, [22])
+            self.assertEqual(res2.ports, [22])
+
+            # Inactive sshd.socket ignores leftover drop-in on disk.
+            (paths.sshd_socket_d / "override.conf").write_text(
+                "[Socket]\nListenStream=\nListenStream=2244\n",
+                encoding="utf-8",
+            )
+            for state in ("disabled", "masked", "masked-runtime"):
+                runner_inactive = MockRunner(
+                    responses={
+                        (
+                            "systemctl",
+                            "show",
+                            "sshd.socket",
+                            "-p",
+                            "ActiveState",
+                            "-p",
+                            "UnitFileState",
+                            "-p",
+                            "Listen",
+                        ): CommandResult(
+                            (),
+                            0,
+                            f"ActiveState=inactive\nUnitFileState={state}\n",
+                            "",
+                        ),
+                    },
+                    default_returncode=1,
+                )
+                res_inactive = detect_ssh_ports(runner_inactive, paths, environ={})
+                self.assertFalse(res_inactive.ssh_socket_active)
+                self.assertEqual(res_inactive.socket_ports, [])
+                self.assertTrue(res_inactive.used_default_22)
+                self.assertEqual(res_inactive.ports, [22])
+
+            # Disk fallback when systemctl fails: drop-in -> wants symlink -> masked /dev/null.
+            runner_fail = MockRunner(default_returncode=1)
+            res_fb = detect_ssh_ports(runner_fail, paths, environ={})
+            self.assertTrue(res_fb.ssh_socket_active)
+            self.assertEqual(res_fb.socket_ports, [2244])
+            self.assertFalse(res_fb.used_default_22)
+            self.assertEqual(res_fb.ports, [2244])
+
+            (paths.sshd_socket_d / "override.conf").unlink()
+            paths.sshd_socket_units[1].write_text("[Socket]\nListenStream=2255\n", encoding="utf-8")
+            paths.sockets_target_wants_sshd.parent.mkdir(parents=True, exist_ok=True)
+            os.symlink(paths.sshd_socket_units[1], paths.sockets_target_wants_sshd)
+            res_wants = detect_ssh_ports(runner_fail, paths, environ={})
+            self.assertTrue(res_wants.ssh_socket_active)
+            self.assertEqual(res_wants.socket_ports, [2255])
+            self.assertEqual(res_wants.ports, [2255])
+
+            paths.sshd_socket_units[0].parent.mkdir(parents=True, exist_ok=True)
+            os.symlink("/dev/null", paths.sshd_socket_units[0])
+            res_masked = detect_ssh_ports(runner_fail, paths, environ={})
+            self.assertFalse(res_masked.ssh_socket_active)
+            self.assertEqual(res_masked.socket_ports, [])
+
+    def test_dual_ssh_socket_and_sshd_socket_isolation(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            paths = SystemPaths.under_root(root)
+            paths.sshd_config.parent.mkdir(parents=True, exist_ok=True)
+            paths.sshd_config.write_text("# Port 22\n", encoding="utf-8")
+
+            # ssh.socket on 2201, sshd.socket with reset drop-in on 2202 (reset must stay isolated).
+            paths.ssh_socket_units[1].parent.mkdir(parents=True, exist_ok=True)
+            paths.ssh_socket_units[1].write_text("[Socket]\nListenStream=2201\n", encoding="utf-8")
+            paths.sshd_socket_units[1].parent.mkdir(parents=True, exist_ok=True)
+            paths.sshd_socket_units[1].write_text("[Socket]\nListenStream=22\n", encoding="utf-8")
+            paths.sshd_socket_d.mkdir(parents=True, exist_ok=True)
+            (paths.sshd_socket_d / "override.conf").write_text(
+                "[Socket]\nListenStream=\nListenStream=2202\n",
+                encoding="utf-8",
+            )
+
+            runner_both = MockRunner(
+                responses={
+                    (
+                        "systemctl",
+                        "show",
+                        "ssh.socket",
+                        "-p",
+                        "ActiveState",
+                        "-p",
+                        "UnitFileState",
+                        "-p",
+                        "Listen",
+                    ): CommandResult((), 0, "ActiveState=active\nUnitFileState=enabled\n", ""),
+                    (
+                        "systemctl",
+                        "show",
+                        "sshd.socket",
+                        "-p",
+                        "ActiveState",
+                        "-p",
+                        "UnitFileState",
+                        "-p",
+                        "Listen",
+                    ): CommandResult((), 0, "ActiveState=active\nUnitFileState=enabled\n", ""),
+                    ("ss", "-tlnp"): CommandResult((), 0, "", ""),
+                }
+            )
+            res_both = detect_ssh_ports(runner_both, paths, environ={})
+            self.assertTrue(res_both.ssh_socket_active)
+            self.assertFalse(res_both.used_default_22)
+            self.assertEqual(res_both.socket_ports, [2201, 2202])
+            self.assertEqual(res_both.ports, [2201, 2202])
+
+            # Inactive ssh.socket leftover drop-in must not pollute active sshd.socket.
+            paths.ssh_socket_d.mkdir(parents=True, exist_ok=True)
+            (paths.ssh_socket_d / "stale.conf").write_text(
+                "[Socket]\nListenStream=2299\n",
+                encoding="utf-8",
+            )
+            runner_one = MockRunner(
+                responses={
+                    (
+                        "systemctl",
+                        "show",
+                        "ssh.socket",
+                        "-p",
+                        "ActiveState",
+                        "-p",
+                        "UnitFileState",
+                        "-p",
+                        "Listen",
+                    ): CommandResult((), 0, "ActiveState=inactive\nUnitFileState=disabled\n", ""),
+                    (
+                        "systemctl",
+                        "show",
+                        "sshd.socket",
+                        "-p",
+                        "ActiveState",
+                        "-p",
+                        "UnitFileState",
+                        "-p",
+                        "Listen",
+                    ): CommandResult(
+                        (),
+                        0,
+                        "ActiveState=active\nUnitFileState=enabled\nListen=0.0.0.0:2202 (Stream)\n",
+                        "",
+                    ),
+                    ("ss", "-tlnp"): CommandResult((), 0, "", ""),
+                }
+            )
+            res_one = detect_ssh_ports(runner_one, paths, environ={})
+            self.assertTrue(res_one.ssh_socket_active)
+            self.assertFalse(res_one.used_default_22)
+            self.assertEqual(res_one.socket_ports, [2202])
+            self.assertEqual(res_one.ports, [2202])
+
+            # Active sshd.socket with only UNIX socket (no TCP ports) allows safe default 22 fallback.
+            (paths.sshd_socket_d / "override.conf").write_text(
+                "[Socket]\nListenStream=\nListenStream=/run/sshd.sock\n",
+                encoding="utf-8",
+            )
+            runner_unix_only = MockRunner(
+                responses={
+                    (
+                        "systemctl",
+                        "show",
+                        "ssh.socket",
+                        "-p",
+                        "ActiveState",
+                        "-p",
+                        "UnitFileState",
+                        "-p",
+                        "Listen",
+                    ): CommandResult((), 0, "ActiveState=inactive\nUnitFileState=disabled\n", ""),
+                    (
+                        "systemctl",
+                        "show",
+                        "sshd.socket",
+                        "-p",
+                        "ActiveState",
+                        "-p",
+                        "UnitFileState",
+                        "-p",
+                        "Listen",
+                    ): CommandResult(
+                        (),
+                        0,
+                        "ActiveState=active\nUnitFileState=enabled\nListen=/run/sshd.sock (Stream)\n",
+                        "",
+                    ),
+                    ("ss", "-tlnp"): CommandResult((), 0, "", ""),
+                }
+            )
+            res_unix = detect_ssh_ports(runner_unix_only, paths, environ={})
+            self.assertTrue(res_unix.ssh_socket_active)
+            self.assertEqual(res_unix.socket_ports, [])
+            self.assertTrue(res_unix.used_default_22)
+            self.assertEqual(res_unix.ports, [22])
 
 
 if __name__ == "__main__":

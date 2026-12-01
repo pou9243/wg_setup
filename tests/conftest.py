@@ -382,7 +382,7 @@ def make_standard_runner(
         )
 
     def handle_systemctl(args: tuple[str, ...], **_kw: object) -> CommandResult:
-        if len(args) >= 3 and args[1] == "show" and args[2] == "ssh.socket":
+        if len(args) >= 3 and args[1] == "show" and args[2] in ("ssh.socket", "sshd.socket"):
             return CommandResult(args, 1, "", "")
         if len(args) >= 4 and args[1] in ("is-active", "is-enabled") and args[2] == "--quiet":
             if args[3] == "nftables":

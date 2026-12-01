@@ -55,7 +55,7 @@ class TestModesAndSecurityE2E(unittest.TestCase):
                 is_root=False,
                 tun_available=False,
                 os_id="fedora",
-                os_version="40",
+                os_version="rawhide",
             )
 
             # 1) System mode --dry-run does not hard-fail on non-root/unsupported OS/no TUN/no wg

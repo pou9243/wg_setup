@@ -27,7 +27,21 @@ from .models import (
 SUPPORTED_OS_VERSIONS: dict[str, frozenset[str]] = {
     "ubuntu": frozenset({"22.04", "24.04"}),
     "debian": frozenset({"12"}),
+    "rhel": frozenset({"9", "10"}),
+    "rocky": frozenset({"9", "10"}),
+    "almalinux": frozenset({"9", "10"}),
+    "ol": frozenset({"9", "10"}),
+    "centos": frozenset({"9", "10"}),
 }
+_DEBIAN_FAMILY_OS_IDS: frozenset[str] = frozenset({"ubuntu", "debian"})
+_RHEL_CLONE_OS_IDS: frozenset[str] = frozenset({"rhel", "rocky", "almalinux", "ol", "centos"})
+_RHEL_FAMILY_OS_IDS: frozenset[str] = _RHEL_CLONE_OS_IDS | frozenset({"fedora"})
+_FEDORA_MIN_MAJOR_VERSION = 40
+_MAJOR_VERSION_RE = re.compile(r"([0-9]+)(?:\.[0-9]+)*", re.ASCII)
+_SUPPORTED_OS_LABEL = (
+    "Supported OS: Ubuntu 22.04/24.04, Debian 12, "
+    "RHEL/Rocky/AlmaLinux/Oracle Linux/CentOS Stream 9/10, Fedora 40+."
+)
 
 _PACKAGE_NAME_RE = re.compile(r"[a-zA-Z0-9][a-zA-Z0-9+.:-]*", re.ASCII)
 _KEY_LINE_RE = re.compile(r"(?im)^(\s*(?:PrivateKey|PresharedKey)\s*=\s*).*$")
@@ -59,7 +73,62 @@ _DEFAULT_READONLY_PREFIXES: tuple[tuple[str, ...], ...] = (
     ("ip6tables-save",),
     ("iptables", "-S"),
     ("ip6tables", "-S"),
+    ("getenforce",),
 )
+
+_FIREWALL_CMD_FORBIDDEN_PREFIXES: tuple[str, ...] = (
+    "--add-",
+    "--remove-",
+    "--new-",
+    "--delete-",
+    "--set-",
+    "--change-",
+    "--enable-",
+    "--disable-",
+)
+_FIREWALL_CMD_FORBIDDEN_EXACT: frozenset[str] = frozenset(
+    {
+        "--reload",
+        "--complete-reload",
+        "--runtime-to-permanent",
+        "--check-config",
+        "--direct",
+        "--offline",
+        "--panic-on",
+        "--panic-off",
+        "--lockdown-on",
+        "--lockdown-off",
+    }
+)
+_FIREWALL_CMD_ZERO_ARG_MODIFIERS: frozenset[str] = frozenset({"--permanent", "--quiet"})
+_FIREWALL_CMD_VALUED_MODIFIERS: frozenset[str] = frozenset({"--zone", "--policy"})
+_FIREWALL_CMD_ZERO_ARG_INSPECTION: frozenset[str] = frozenset(
+    {
+        "--state",
+        "--version",
+        "--get-default-zone",
+        "--get-active-zones",
+        "--get-zones",
+        "--get-policies",
+    }
+)
+_FIREWALL_CMD_SINGLE_ARG_INSPECTION: frozenset[str] = frozenset(
+    {
+        "--get-zone-of-interface",
+        "--info-zone",
+        "--info-policy",
+    }
+)
+_FIREWALL_CMD_ZERO_ARG_QUERIES: frozenset[str] = frozenset(
+    {
+        "--query-masquerade",
+        "--query-panic",
+        "--query-lockdown",
+        "--query-forward",
+    }
+)
+_FIREWALL_CMD_LIST_FLAG_RE = re.compile(r"--list-[a-z0-9-]+", re.ASCII)
+_FIREWALL_CMD_QUERY_FLAG_RE = re.compile(r"--query-[a-z0-9-]+", re.ASCII)
 
 _IPTABLES_MUTATION_FLAGS: frozenset[str] = frozenset(
     {
@@ -97,6 +166,7 @@ _FORBIDDEN_READONLY_FLAGS: dict[str, frozenset[str]] = {
 
 __all__ = [
     "SUPPORTED_OS_VERSIONS",
+    "get_os_family",
     "SystemPaths",
     "CommandResult",
     "CommandRunner",
@@ -105,6 +175,53 @@ __all__ = [
     "DryRunCommandRunner",
     "SystemAdapter",
 ]
+
+
+def _parse_major_version(version_id: str) -> int | None:
+    """Parse an ASCII numeric VERSION_ID (e.g. '9.4', '40') into an integer major version."""
+    if not isinstance(version_id, str) or not version_id or _has_control_char(version_id):
+        return None
+    match = _MAJOR_VERSION_RE.fullmatch(version_id)
+    if match is None:
+        return None
+    major_str = match.group(1)
+    # Guard against Python 3.11+ int_max_str_digits limit on absurdly long digit sequences.
+    if len(major_str) > 9:
+        return None
+    return int(major_str)
+
+
+def _is_supported_os(os_id: str, os_version: str) -> bool:
+    """Return True if os_id and os_version match the explicit supported OS allowlist."""
+    if not isinstance(os_id, str) or not isinstance(os_version, str):
+        return False
+    if not os_id or _has_control_char(os_id) or not os_version or _has_control_char(os_version):
+        return False
+    norm_id = os_id.strip().lower()
+    if norm_id == "ubuntu":
+        return os_version in SUPPORTED_OS_VERSIONS["ubuntu"]
+    if norm_id == "debian":
+        major = _parse_major_version(os_version)
+        return major is not None and str(major) in SUPPORTED_OS_VERSIONS["debian"]
+    if norm_id in _RHEL_CLONE_OS_IDS:
+        major = _parse_major_version(os_version)
+        return major is not None and str(major) in SUPPORTED_OS_VERSIONS[norm_id]
+    if norm_id == "fedora":
+        major = _parse_major_version(os_version)
+        return major is not None and major >= _FEDORA_MIN_MAJOR_VERSION
+    return False
+
+
+def get_os_family(os_id: str) -> str:
+    """Return the OS family ('debian', 'rhel', or 'unknown') for a normalized OS ID."""
+    if not isinstance(os_id, str) or _has_control_char(os_id):
+        return "unknown"
+    norm_id = os_id.strip().lower()
+    if norm_id in _DEBIAN_FAMILY_OS_IDS:
+        return "debian"
+    if norm_id in _RHEL_FAMILY_OS_IDS:
+        return "rhel"
+    return "unknown"
 
 
 @dataclass
@@ -124,7 +241,19 @@ class SystemPaths:
     )
     ssh_socket_d: Path = Path("/etc/systemd/system/ssh.socket.d")
     sockets_target_wants_ssh: Path = Path("/etc/systemd/system/sockets.target.wants/ssh.socket")
+    sshd_socket_units: tuple[Path, ...] = (
+        Path("/etc/systemd/system/sshd.socket"),
+        Path("/usr/lib/systemd/system/sshd.socket"),
+        Path("/lib/systemd/system/sshd.socket"),
+    )
+    sshd_socket_d: Path = Path("/etc/systemd/system/sshd.socket.d")
+    sockets_target_wants_sshd: Path = Path("/etc/systemd/system/sockets.target.wants/sshd.socket")
     nftables_conf: Path = Path("/etc/nftables.conf")
+    nftables_sysconfig_conf: Path = Path("/etc/sysconfig/nftables.conf")
+    firewalld_dir: Path = Path("/etc/firewalld")
+    iptables_init: Path = Path("/usr/libexec/iptables/iptables.init")
+    ip6tables_init: Path = Path("/usr/libexec/iptables/ip6tables.init")
+    selinux_enforce: Path = Path("/sys/fs/selinux/enforce")
     ufw_user_rules: Path = Path("/etc/ufw/user.rules")
     ufw_user6_rules: Path = Path("/etc/ufw/user6.rules")
     ufw_default_conf: Path = Path("/etc/default/ufw")
@@ -149,7 +278,19 @@ class SystemPaths:
             ),
             ssh_socket_d=base / "etc/systemd/system/ssh.socket.d",
             sockets_target_wants_ssh=base / "etc/systemd/system/sockets.target.wants/ssh.socket",
+            sshd_socket_units=(
+                base / "etc/systemd/system/sshd.socket",
+                base / "usr/lib/systemd/system/sshd.socket",
+                base / "lib/systemd/system/sshd.socket",
+            ),
+            sshd_socket_d=base / "etc/systemd/system/sshd.socket.d",
+            sockets_target_wants_sshd=base / "etc/systemd/system/sockets.target.wants/sshd.socket",
             nftables_conf=base / "etc/nftables.conf",
+            nftables_sysconfig_conf=base / "etc/sysconfig/nftables.conf",
+            firewalld_dir=base / "etc/firewalld",
+            iptables_init=base / "usr/libexec/iptables/iptables.init",
+            ip6tables_init=base / "usr/libexec/iptables/ip6tables.init",
+            selinux_enforce=base / "sys/fs/selinux/enforce",
             ufw_user_rules=base / "etc/ufw/user.rules",
             ufw_user6_rules=base / "etc/ufw/user6.rules",
             ufw_default_conf=base / "etc/default/ufw",
@@ -433,6 +574,87 @@ class DryRunRecord:
     check: bool = True
 
 
+def _is_readonly_firewall_cmd(rest: tuple[str, ...]) -> bool:
+    """Strictly validate all tokens of a firewall-cmd invocation as read-only inspection."""
+    if not rest:
+        return False
+    for tok in rest:
+        if not tok or _has_control_char(tok) or ";" in tok:
+            return False
+
+    saw_inspection = False
+    idx = 0
+    total = len(rest)
+    while idx < total:
+        tok = rest[idx]
+        flag_name, sep, eq_val = tok.partition("=")
+        has_eq = sep == "="
+
+        if flag_name.startswith(_FIREWALL_CMD_FORBIDDEN_PREFIXES) or (
+            flag_name in _FIREWALL_CMD_FORBIDDEN_EXACT
+        ):
+            return False
+
+        if flag_name in _FIREWALL_CMD_ZERO_ARG_MODIFIERS:
+            if has_eq:
+                return False
+            idx += 1
+            continue
+
+        if flag_name in _FIREWALL_CMD_VALUED_MODIFIERS:
+            if has_eq:
+                if not eq_val or eq_val.startswith("-"):
+                    return False
+                idx += 1
+            else:
+                if idx + 1 >= total or not rest[idx + 1] or rest[idx + 1].startswith("-"):
+                    return False
+                idx += 2
+            continue
+
+        if (
+            flag_name in _FIREWALL_CMD_ZERO_ARG_INSPECTION
+            or _FIREWALL_CMD_LIST_FLAG_RE.fullmatch(flag_name) is not None
+        ):
+            if has_eq:
+                return False
+            saw_inspection = True
+            idx += 1
+            continue
+
+        if flag_name in _FIREWALL_CMD_SINGLE_ARG_INSPECTION:
+            if has_eq:
+                if not eq_val or eq_val.startswith("-"):
+                    return False
+                idx += 1
+            else:
+                if idx + 1 >= total or not rest[idx + 1] or rest[idx + 1].startswith("-"):
+                    return False
+                idx += 2
+            saw_inspection = True
+            continue
+
+        if _FIREWALL_CMD_QUERY_FLAG_RE.fullmatch(flag_name) is not None:
+            if flag_name in _FIREWALL_CMD_ZERO_ARG_QUERIES:
+                if has_eq:
+                    return False
+                idx += 1
+            elif has_eq:
+                if not eq_val or eq_val.startswith("-"):
+                    return False
+                idx += 1
+            else:
+                if idx + 1 >= total or not rest[idx + 1] or rest[idx + 1].startswith("-"):
+                    return False
+                idx += 2
+            saw_inspection = True
+            continue
+
+        return False
+
+    return saw_inspection
+
+
 class DryRunCommandRunner:
     """CommandRunner that delegates read-only probes and records mutating commands."""
 
@@ -455,7 +677,12 @@ class DryRunCommandRunner:
     def _is_readonly_command(self, args_tuple: tuple[str, ...]) -> bool:
         binary = args_tuple[0]
         rest = args_tuple[1:]
-        if binary == "sysctl":
+        if binary == "firewall-cmd":
+            if not _is_readonly_firewall_cmd(rest):
+                return False
+            if self._readonly_prefixes is _DEFAULT_READONLY_PREFIXES:
+                return True
+        elif binary == "sysctl":
             for arg in rest:
                 if "=" in arg:
                     return False
@@ -667,8 +894,13 @@ class SystemAdapter:
             elif key == "VERSION_ID":
                 os_version = val.strip()
 
-        supported = bool(os_id) and os_version in SUPPORTED_OS_VERSIONS.get(os_id, frozenset())
+        supported = _is_supported_os(os_id, os_version)
         return (os_id, os_version, supported)
+
+    def get_os_family(self) -> str:
+        """Return the detected host OS family ('debian', 'rhel', or 'unknown')."""
+        os_id, _, _ = self.detect_os()
+        return get_os_family(os_id)
 
     def require_supported_os(self) -> None:
         """Raise WgEnvironmentError (Exit 3) when the host OS is unsupported."""
@@ -678,13 +910,11 @@ class SystemAdapter:
             safe_version = _sanitize_ascii_detail(os_version)
             if not safe_id:
                 raise WgEnvironmentError(
-                    "Unsupported or undetectable operating system. "
-                    "Supported OS: Ubuntu 22.04, Ubuntu 24.04, Debian 12."
+                    f"Unsupported or undetectable operating system. {_SUPPORTED_OS_LABEL}"
                 )
             version_part = f" {safe_version}" if safe_version else ""
             raise WgEnvironmentError(
-                f"Unsupported operating system: {safe_id}{version_part}. "
-                "Supported OS: Ubuntu 22.04, Ubuntu 24.04, Debian 12."
+                f"Unsupported operating system: {safe_id}{version_part}. {_SUPPORTED_OS_LABEL}"
             )
 
     def check_tun_device(self) -> bool:
@@ -787,8 +1017,37 @@ class SystemAdapter:
             frozenset({"", "active", "reloading", "activating"}),
         )
 
-    def install_packages(self, packages: Sequence[str], *, stderr: TextIO | None = None) -> None:
-        """Install Debian/Ubuntu apt packages non-interactively, streaming output to stderr."""
+    @staticmethod
+    def _format_rhel_epel_guidance(os_id: str, version_id: str) -> str:
+        """Build pure 7-bit ASCII OS-specific EPEL/CRB setup guidance for RHEL and clones."""
+        major = _parse_major_version(version_id)
+        el_ver = str(major) if major in (9, 10) else "<9|10>"
+        if os_id == "rhel":
+            hint = (
+                f"subscription-manager repos --enable codeready-builder-for-rhel-{el_ver}-$(arch)-rpms && "
+                f"dnf install -y https://dl.fedoraproject.org/pub/epel/epel-release-latest-{el_ver}.noarch.rpm"
+            )
+        elif os_id == "ol":
+            hint = (
+                f"dnf config-manager --set-enabled ol{el_ver}_codeready_builder && "
+                f"dnf install -y oracle-epel-release-el{el_ver}"
+            )
+        else:
+            hint = "dnf config-manager --set-enabled crb && dnf install -y epel-release"
+        return (
+            f"[ERR] Package installation on {os_id} {el_ver} requires CRB and EPEL repositories "
+            "(not auto-enabled by wg-setup). Enable them manually and retry: "
+            f"{hint}\n"
+        )
+
+    def install_packages(
+        self,
+        packages: Sequence[str],
+        *,
+        stderr: TextIO | None = None,
+        os_id: str | None = None,
+    ) -> None:
+        """Install OS packages non-interactively via apt-get or dnf, streaming output to stderr."""
         if isinstance(packages, (str, bytes, bytearray)) or not isinstance(packages, Sequence):
             raise ValidationError("Invalid package list: expected a sequence of package names.")
 
@@ -809,29 +1068,177 @@ class SystemAdapter:
             return
 
         self.require_root()
-        target_stderr = stderr if stderr is not None else sys.stderr
-        apt_env = {"DEBIAN_FRONTEND": "noninteractive", "LC_ALL": "C"}
+        if os_id is not None:
+            if not isinstance(os_id, str) or _has_control_char(os_id):
+                raise ValidationError("Invalid OS identifier.")
+            resolved_id = os_id.strip().lower()
+            resolved_version = ""
+        else:
+            resolved_id, resolved_version, _ = self.detect_os()
 
+        family = get_os_family(resolved_id)
+        target_stderr = stderr if stderr is not None else sys.stderr
+        pkg_list = ", ".join(unique_packages)
+
+        if family == "debian":
+            apt_env = {"DEBIAN_FRONTEND": "noninteractive", "LC_ALL": "C"}
+            try:
+                self.runner.run(
+                    ["apt-get", "update", "-qq"],
+                    check=True,
+                    env=apt_env,
+                    input_text=None,
+                    stream_to_stderr=target_stderr,
+                )
+                self.runner.run(
+                    ["apt-get", "install", "-y", "-qq", *unique_packages],
+                    check=True,
+                    env=apt_env,
+                    input_text=None,
+                    stream_to_stderr=target_stderr,
+                )
+            except WgEnvironmentError:
+                raise
+            except ExecutionError as exc:
+                raise WgEnvironmentError(
+                    f"Failed to install required packages ({pkg_list}): {exc}"
+                ) from exc
+            return
+
+        if family == "rhel":
+            dnf_env = {"LC_ALL": "C"}
+            try:
+                self.runner.run(
+                    ["dnf", "install", "-y", "-q", *unique_packages],
+                    check=True,
+                    env=dnf_env,
+                    input_text=None,
+                    stream_to_stderr=target_stderr,
+                )
+            except WgEnvironmentError:
+                raise
+            except ExecutionError as exc:
+                if resolved_id in _RHEL_CLONE_OS_IDS:
+                    target_stderr.write(
+                        self._format_rhel_epel_guidance(resolved_id, resolved_version)
+                    )
+                    target_stderr.flush()
+                    raise WgEnvironmentError(
+                        f"Failed to install required packages ({pkg_list}) on {resolved_id}: "
+                        f"ensure EPEL and CRB repositories are enabled. {exc}"
+                    ) from exc
+                raise WgEnvironmentError(
+                    f"Failed to install required packages ({pkg_list}) on {resolved_id}: {exc}"
+                ) from exc
+            return
+
+        safe_id = _sanitize_ascii_detail(resolved_id) or "unknown"
+        raise WgEnvironmentError(
+            f"Cannot install packages on unsupported or unknown OS '{safe_id}'."
+        )
+
+    def is_selinux_enabled(self) -> bool:
+        """Return True if SELinux is enforcing or permissive via getenforce or sysfs fallback."""
         try:
-            self.runner.run(
-                ["apt-get", "update", "-qq"],
-                check=True,
-                env=apt_env,
-                stream_to_stderr=target_stderr,
+            res = self.runner.run(["getenforce"], check=False, env={"LC_ALL": "C"})
+        except (WgEnvironmentError, ExecutionError):
+            res = None
+
+        if res is not None and res.returncode == 0:
+            mode = res.stdout.strip().lower()
+            if mode in ("enforcing", "permissive"):
+                return True
+            if mode == "disabled":
+                return False
+
+        enforce_text = self._read_regular_text_allow_symlink(self.paths.selinux_enforce)
+        if enforce_text is not None:
+            return enforce_text.strip() in ("1", "0")
+        return False
+
+    def restore_selinux_context(
+        self,
+        targets: Path | str | Sequence[Path | str],
+        *,
+        recursive: bool = False,
+        system_mode: bool = True,
+        stderr: TextIO | None = None,
+    ) -> bool:
+        """Best-effort restorecon on existing non-symlink paths in live system mode."""
+        if not system_mode or isinstance(self.runner, DryRunCommandRunner):
+            return False
+
+        if isinstance(targets, (str, Path)):
+            raw_targets: list[Path | str] = [targets]
+        elif isinstance(targets, (bytes, bytearray)) or not isinstance(targets, Sequence):
+            raise ValidationError(
+                "Invalid SELinux restore targets: expected a Path, string, or sequence."
             )
-            self.runner.run(
-                ["apt-get", "install", "-y", "-qq", *unique_packages],
-                check=True,
-                env=apt_env,
-                stream_to_stderr=target_stderr,
-            )
-        except WgEnvironmentError:
-            raise
-        except ExecutionError as exc:
-            pkg_list = ", ".join(unique_packages)
-            raise WgEnvironmentError(
-                f"Failed to install required packages ({pkg_list}): {exc}"
-            ) from exc
+        else:
+            raw_targets = list(targets)
+
+        existing_paths: list[str] = []
+        seen: set[str] = set()
+        for item in raw_targets:
+            if isinstance(item, Path):
+                raw_str = str(item)
+            elif isinstance(item, str):
+                raw_str = item
+            else:
+                raise ValidationError(
+                    "Invalid SELinux restore target: expected a string or Path."
+                )
+            if not raw_str or not raw_str.strip():
+                raise ValidationError("Invalid SELinux restore target: must not be empty.")
+            if _has_control_char(raw_str):
+                raise ValidationError(
+                    "Invalid SELinux restore target: contains forbidden control characters."
+                )
+            if raw_str.startswith("-"):
+                raise ValidationError(
+                    "Invalid SELinux restore target: must not start with '-'."
+                )
+
+            path_obj = Path(raw_str)
+            path_key = str(path_obj)
+            if path_key in seen:
+                continue
+            seen.add(path_key)
+            try:
+                lst = os.lstat(path_obj)
+            except OSError:
+                continue
+            if stat.S_ISLNK(lst.st_mode):
+                continue
+            existing_paths.append(path_key)
+
+        if not existing_paths:
+            return False
+
+        target_stderr = stderr if stderr is not None else sys.stderr
+        cmd = ["restorecon", *(["-R"] if recursive else []), *existing_paths]
+        try:
+            if not self.is_selinux_enabled() or not self.command_exists("restorecon"):
+                return False
+            res = self.runner.run(cmd, check=False, env={"LC_ALL": "C"})
+        except (WgEnvironmentError, ExecutionError, ValidationError, OSError) as exc:
+            detail = _sanitize_ascii_detail(str(exc))
+            msg = "[WARN] Failed to restore SELinux context"
+            if detail:
+                msg = f"{msg}: {detail}"
+            target_stderr.write(f"{msg}\n")
+            target_stderr.flush()
+            return False
+
+        if res.returncode != 0:
+            detail = _sanitize_ascii_detail(res.stderr.strip() or res.stdout.strip())
+            msg = f"[WARN] restorecon exited with code {res.returncode}"
+            if detail:
+                msg = f"{msg}: {detail}"
+            target_stderr.write(f"{msg}\n")
+            target_stderr.flush()
+            return False
+        return True
 
     def _safe_read_text(self, path: Path) -> str:
         """Read UTF-8 text from a regular file using lstat + O_NOFOLLOW|O_NONBLOCK + fstat."""
