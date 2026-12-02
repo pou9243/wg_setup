@@ -249,7 +249,7 @@ def _create_parsers(
     common_parent.add_argument(
         "--output-only",
         action="store_true",
-        help="Generate WireGuard configs only (skip sysctl, firewall, systemd, sync).",
+        help="Generate WireGuard configs only (skip sysctl, firewall, systemd, pkg install, SELinux, sync).",
     )
     common_parent.add_argument(
         "--config-dir",

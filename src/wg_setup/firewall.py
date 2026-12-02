@@ -1583,13 +1583,13 @@ def _save_rhel_iptables_init(
         if during_rollback:
             _write_warn(
                 stderr,
-                f"RHEL persistence script '{safe_path}' not found during rollback; "
+                f"RHEL/Fedora persistence script '{safe_path}' not found during rollback; "
                 f"live {label} rules were restored, but saved rules on disk may be stale.",
             )
         else:
             _write_warn(
                 stderr,
-                f"RHEL persistence script '{safe_path}' not found; {label} rules are active "
+                f"RHEL/Fedora persistence script '{safe_path}' not found; {label} rules are active "
                 "in memory only and may not persist across reboot.",
             )
         return False
@@ -1904,7 +1904,7 @@ class FirewallManager:
                     elif warnings_out is not None:
                         safe_v4 = _sanitize_ascii_text(str(paths.iptables_init))
                         warnings_out.append(
-                            f"RHEL persistence script '{safe_v4}' not found; iptables rules "
+                            f"RHEL/Fedora persistence script '{safe_v4}' not found; iptables rules "
                             "will be active in memory only and may not persist across reboot."
                         )
                     if need_ip6_save:
@@ -1913,7 +1913,7 @@ class FirewallManager:
                         elif warnings_out is not None:
                             safe_v6 = _sanitize_ascii_text(str(paths.ip6tables_init))
                             warnings_out.append(
-                                f"RHEL persistence script '{safe_v6}' not found; ip6tables rules "
+                                f"RHEL/Fedora persistence script '{safe_v6}' not found; ip6tables rules "
                                 "will be active in memory only and may not persist across reboot."
                             )
             else:

@@ -2987,8 +2987,12 @@ class TestRhelIptablesPersistence(unittest.TestCase):
                 state, [22], 51820, "wg0", "eth0", ipv6_enabled=True, os_family="rhel", paths=paths_none
             )
             self.assertFalse(any("save" in line for line in plan_rhel10.commands_preview))
-            self.assertTrue(any("iptables.init" in w for w in plan_rhel10.warnings))
-            self.assertTrue(any("ip6tables.init" in w for w in plan_rhel10.warnings))
+            self.assertTrue(
+                any("RHEL/Fedora persistence script" in w and "iptables.init" in w for w in plan_rhel10.warnings)
+            )
+            self.assertTrue(
+                any("RHEL/Fedora persistence script" in w and "ip6tables.init" in w for w in plan_rhel10.warnings)
+            )
             self.assertTrue(all(w.isascii() for w in plan_rhel10.warnings))
 
     def test_rhel_iptables_apply_and_rollback_dual_stack_v4_only_absent_and_failures(self) -> None:

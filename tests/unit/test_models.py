@@ -69,7 +69,7 @@ def _assert_safe_ascii_message(testcase: unittest.TestCase, exc: ValidationError
 
 class TestPackageExportsAndConstants(unittest.TestCase):
     def test_version_and_all_exports(self) -> None:
-        self.assertEqual(__version__, "0.1.0")
+        self.assertEqual(__version__, "0.2.0")
         expected_all = [
             "__version__",
             "ExitCode",

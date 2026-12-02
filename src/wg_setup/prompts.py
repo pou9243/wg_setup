@@ -1716,7 +1716,7 @@ def run_interactive_peer_add(
         if ctx.output_only:
             if not wg_installed:
                 raise WgEnvironmentError(
-                    "Missing required command(s) (wireguard-tools). "
+                    "Missing required package(s) (wireguard-tools). "
                     "Package installation is disabled in --output-only / non-system --config-dir mode."
                 )
         else:

@@ -15,10 +15,12 @@ A zero-dependency Python CLI tool for deploying a WireGuard VPN server and manag
 ## Features
 
 - **Zero Runtime PyPI Dependencies:** Built on the Python 3.10+ standard library (PEP 668 compatible).
+- **Cross-Distro Linux Support:** Supports Ubuntu, Debian, RHEL, Rocky Linux, AlmaLinux, Oracle Linux, CentOS Stream, and Fedora via OS-aware `apt-get`/`dnf` package management and firewall persistence.
 - **Interactive & Automated Modes:** Supports a guided interactive menu (`wg-setup`) as well as scriptable `--non-interactive` subcommands.
 - **Preview & Isolation Modes:** Inspect planned configs and commands with `--dry-run`, or generate files without modifying host settings via `--output-only` or a custom `--config-dir`.
-- **SSH Port Safeguards:** Scans four sources (`sshd_config` + recursive `Include`, systemd `ssh.socket`, `ss -tlnp`, and `SSH_CONNECTION`) for SSH ports and inserts allow rules at top priority before applying `ufw`, `nftables`, or `iptables` changes.
+- **SSH Port Safeguards:** Scans four sources (`sshd_config` + recursive `Include`, systemd `ssh.socket` / `sshd.socket`, `ss -tlnp`, and `SSH_CONNECTION`) for SSH ports and inserts allow rules at top priority before applying `ufw`, `firewalld`, `nftables`, or `iptables` changes.
 - **Active-Firewall-Only Policy:** Modifies active firewalls only; leaves inactive firewalls unchanged unless explicitly enabled (`--enable-firewall` or interactive opt-in).
+- **SELinux Context Preservation:** Runs best-effort `restorecon` on existing created or restored system paths on SELinux-enabled hosts (live system mode only).
 - **Single Source of Truth (SSOT):** Stores server keys, tool policy metadata, and managed peer blocks in `<config-dir>/<iface>.conf` (`0600`) while preserving unmanaged peers and custom directives.
 - **Live Peer Updates (`wg syncconf`):** Applies peer additions and removals to running interfaces via `wg syncconf` instead of restarting the interface.
 - **Best-Effort Rollback (Undo Stack):** Attempts to roll back partial changes in reverse (LIFO) order on failure or `Ctrl+C` (`SIGINT`), and archives existing configs before `init --force`.
@@ -26,37 +28,100 @@ A zero-dependency Python CLI tool for deploying a WireGuard VPN server and manag
 
 ## Requirements
 
-### Target Operating Systems
+### Supported Operating Systems
 
-- **Ubuntu 22.04 LTS**
-- **Ubuntu 24.04 LTS** (including systemd `ssh.socket` parsing)
-- **Debian 12 (Bookworm)**
+| OS Family | Distributions & Versions | Package Manager | Notes |
+| :--- | :--- | :--- | :--- |
+| **Debian family** | **Ubuntu 22.04 LTS**, **Ubuntu 24.04 LTS**, **Debian 12 (Bookworm)** | `apt-get` | Supports systemd `ssh.socket` parsing (Ubuntu 24.04+). |
+| **RHEL / Fedora family** | **RHEL 9 / 10**, **Rocky Linux 9 / 10**, **AlmaLinux 9 / 10**, **Oracle Linux 9 / 10**, **CentOS Stream 9 / 10**, **Fedora 40+** | `dnf` | Supports `firewalld`, `sshd.socket`, RHEL `nftables`/`iptables` persistence, and SELinux `restorecon`. |
+
+> **Note:** EL8 (`RHEL 8` and clones) is not supported because the EL8 4.18 kernel does not include the in-tree WireGuard kernel module. Fedora `rawhide` and unlisted distributions are also rejected in system mode (non-system `--config-dir` / `--output-only` mode skips OS checks).
 
 ### Software & Privileges
 
 - **Python:** 3.10 or newer
+  - **EL9 (`RHEL 9`, `Rocky 9`, `AlmaLinux 9`, `Oracle Linux 9`, `CentOS Stream 9`):** The default `/usr/bin/python3` is Python 3.9. Install `python3.11` (or `python3.12`) from the standard AppStream repository and use it to install or run `wg-setup`.
 - **Kernel:** WireGuard kernel module and `/dev/net/tun`
 - **System Packages:**
   - `wireguard-tools` (`wg`, `wg-quick`) — required for server/peer setup
   - `qrencode` — optional, required only for terminal QR code rendering (`--qr` / `peer qr`)
-  - *Tip:* In system mode, `wg-setup` can install missing packages via `apt-get` when `--auto-install-deps` is passed (or when confirmed interactively).
+  - `iptables-services` *(optional, RHEL 9 / clones / Fedora; absent on RHEL 10)* — required only if you actively use `iptables` and want rule persistence across reboots via `/usr/libexec/iptables/iptables.init`
+  - *Tip:* In system mode, `wg-setup` can install missing `wireguard-tools` / `qrencode` packages via `apt-get` or `dnf` when `--auto-install-deps` is passed (or when confirmed interactively).
+  - **Conservative CRB / EPEL Policy (RHEL & Clones):** On RHEL 9/10 and clones, `wireguard-tools` and `qrencode` live in EPEL. `wg-setup` **never** silently enables third-party repositories; enable CRB and EPEL manually before installing packages or using `--auto-install-deps`. On **Fedora 40+**, both packages are in the standard repositories and EPEL is not required.
 - **Privileges:**
-  - `root` / `sudo` is required when modifying the default system path (`/etc/wireguard`, `sysctl`, firewall, and `systemd`).
+  - `root` / `sudo` is required when modifying the default system path (`/etc/wireguard`, `sysctl`, firewall, SELinux contexts, and `systemd`).
   - `root` privileges are not required for `--dry-run`, `--output-only`, or a non-system `--config-dir`.
 
 ## Installation
 
-Modern Debian 12 and Ubuntu 24.04 systems enforce [PEP 668](https://peps.python.org/pep-0668/) (`externally-managed-environment`), so system-wide `pip install` is disabled by default. Choose one of the PEP 668-compliant options below.
+Modern Debian 12, Ubuntu 24.04, and Fedora systems enforce [PEP 668](https://peps.python.org/pep-0668/) (`externally-managed-environment`), so system-wide `pip install` is disabled by default. First install the OS prerequisites for your distribution, then choose one of the PEP 668-compliant installation options below.
+
+### System Prerequisites by Distribution
+
+#### Ubuntu 22.04 / 24.04 & Debian 12
+
+```bash
+sudo apt-get update && sudo apt-get install -y python3-venv wireguard-tools qrencode
+```
+
+#### RHEL 9 & Clones (Rocky 9, AlmaLinux 9, Oracle Linux 9, CentOS Stream 9)
+
+Install Python 3.11 (or 3.12) from AppStream and manually enable CRB + EPEL for your distribution before installing `wireguard-tools` and `qrencode`:
+
+```bash
+# Install AppStream Python 3.11 (required because EL9 default python3 is 3.9)
+sudo dnf install -y python3.11
+
+# Enable CRB + EPEL (choose the command for your distribution):
+# - Rocky Linux 9 / AlmaLinux 9 / CentOS Stream 9:
+sudo dnf config-manager --set-enabled crb && sudo dnf install -y epel-release
+# - RHEL 9:
+sudo subscription-manager repos --enable codeready-builder-for-rhel-9-$(arch)-rpms && \
+  sudo dnf install -y https://dl.fedoraproject.org/pub/epel/epel-release-latest-9.noarch.rpm
+# - Oracle Linux 9:
+sudo dnf config-manager --set-enabled ol9_codeready_builder && \
+  sudo dnf install -y oracle-epel-release-el9
+
+# Install WireGuard tools and optional QR generator
+sudo dnf install -y wireguard-tools qrencode
+```
+
+#### RHEL 10 & Clones (Rocky 10, AlmaLinux 10, Oracle Linux 10, CentOS Stream 10)
+
+EL10 ships with Python 3.12 by default. Manually enable CRB + EPEL 10, then install packages:
+
+```bash
+# Enable CRB + EPEL 10 (choose the command for your distribution):
+# - Rocky Linux 10 / AlmaLinux 10 / CentOS Stream 10:
+sudo dnf config-manager --set-enabled crb && sudo dnf install -y epel-release
+# - RHEL 10:
+sudo subscription-manager repos --enable codeready-builder-for-rhel-10-$(arch)-rpms && \
+  sudo dnf install -y https://dl.fedoraproject.org/pub/epel/epel-release-latest-10.noarch.rpm
+# - Oracle Linux 10:
+sudo dnf config-manager --set-enabled ol10_codeready_builder && \
+  sudo dnf install -y oracle-epel-release-el10
+
+# Install WireGuard tools and optional QR generator
+sudo dnf install -y wireguard-tools qrencode
+```
+
+#### Fedora 40+
+
+`wireguard-tools` and `qrencode` are included in the standard Fedora repositories (EPEL is not required):
+
+```bash
+sudo dnf install -y wireguard-tools qrencode
+```
 
 ### Option 1: Install into a Dedicated Virtual Environment (Recommended for `sudo`)
 
-Installing into `/opt/wg-setup-venv` and symlinking the binary allows running `sudo wg-setup` without manually specifying the virtual environment path:
+Installing into `/opt/wg-setup-venv` and symlinking the binary allows running `sudo wg-setup` without manually specifying the virtual environment path (on **EL9**, replace `python3` with `python3.11`):
 
 ```bash
 git clone https://github.com/pou9243/wg_setup.git
 cd wg_setup
 
-sudo apt-get update && sudo apt-get install -y python3-venv wireguard-tools qrencode
+# On EL9, use python3.11 -m venv /opt/wg-setup-venv instead of python3
 sudo python3 -m venv /opt/wg-setup-venv
 sudo /opt/wg-setup-venv/bin/pip install .
 sudo ln -sf /opt/wg-setup-venv/bin/wg-setup /usr/local/bin/wg-setup
@@ -68,7 +133,7 @@ wg-setup --help
 
 ### Option 2: Run Directly Without Installing (Zero-Dependency Mode)
 
-Because `wg-setup` has no runtime PyPI dependencies, you can run it straight from a cloned checkout:
+Because `wg-setup` has no runtime PyPI dependencies, you can run it straight from a cloned checkout (on **EL9**, use `python3.11` instead of `python3`):
 
 ```bash
 git clone https://github.com/pou9243/wg_setup.git
@@ -87,6 +152,7 @@ sudo PYTHONPATH=src python3 -m wg_setup
 
 ```bash
 git clone https://github.com/pou9243/wg_setup.git
+# On EL9, pass --python python3.11
 pipx install ./wg_setup
 ```
 
@@ -114,7 +180,8 @@ wg-setup init --non-interactive --dry-run \
   --port 51820 \
   --tunnel-mode full
 
-# Initialize the server (auto-installing wireguard-tools if needed)
+# Initialize the server (auto-installing wireguard-tools via apt-get/dnf if needed;
+# on RHEL/clones, ensure CRB and EPEL are already enabled)
 sudo wg-setup init --non-interactive \
   --endpoint vpn.example.com \
   --port 51820 \
@@ -138,7 +205,7 @@ Global flags are accepted **before or after** any subcommand:
 | :--- | :--- | :--- |
 | `--non-interactive` | `false` | Run without interactive prompts (exits with an error if required values are missing). |
 | `--dry-run` | `false` | Print the redacted execution plan and planned commands to `stdout` without changing files or host state. Takes priority over `--output-only`. |
-| `--output-only` | `false` | Create/update WireGuard config files (`0700`/`0600`) only; skip `root`/OS checks, `sysctl`, firewall, `systemd`, `apt-get`, and `wg syncconf`. |
+| `--output-only` | `false` | Create/update WireGuard config files (`0700`/`0600`) only; skip `root`/OS/kernel checks, SSH/live route checks, `sysctl`, firewall, `systemd`, `apt-get`/`dnf`, SELinux `restorecon`, and `wg syncconf`. Generates a deterministic `iptables` NAT template regardless of host OS. |
 | `--config-dir PATH` | `/etc/wireguard` | Configuration directory. Any non-system path automatically enables implicit `--output-only` mode. |
 | `--interface NAME` | `wg0` | WireGuard interface name (`^[a-zA-Z0-9][a-zA-Z0-9_+.-]{0,14}$`). |
 
@@ -168,10 +235,10 @@ Global flags are accepted **before or after** any subcommand:
 | `--dns IPS_OR_NONE` | `1.1.1.1` (full) / `none` (split) | Comma-separated DNS server IPs, or `none` (omits the `DNS =` line). |
 | `--use-psk` / `--no-psk` | `--use-psk` | Enable or disable per-peer PresharedKey generation by default. |
 | `--keepalive SEC` | `25` | Default `PersistentKeepalive` interval in seconds (`0-65535`). |
-| `--store-client-key` / `--no-store-client-key` | `--store-client-key` | Default client key storage policy (`<config-dir>/clients/`, `0600`) recorded in SSOT headers; inherited by `--non-interactive` `peer add` (and interactive `peer add` when `--qr`/`--output` is passed), while interactive `peer add` without delivery flags prompts you to choose among options `[1]`–`[3]`. |
+| `--store-client-key` / `--no-store-client-key` | `--store-client-key` | Default client key storage policy (`<config-dir>/clients/`, `0600`) recorded in SSOT headers; inherited by `--non-interactive` `peer add` (and interactive `peer add` when `--qr` is passed, or when `--no-store-client-key` is the server default with `--qr`/`--output`), while interactive `peer add` without delivery flags (or with `--output` alone under a `--store-client-key` server default) prompts you to choose among options `[1]`–`[3]`. |
 | `--ssh-port PORT[,PORT]` | Auto-detected | Additional SSH TCP port(s) to include before firewall changes (repeatable or CSV). |
-| `--enable-firewall` | `false` | Configure and enable a firewall (`ufw` -> `nftables` -> `iptables`) when none is active. |
-| `--auto-install-deps` | `false` | Automatically install missing `wireguard-tools` via `apt-get` (system mode only). |
+| `--enable-firewall` | `false` | Configure and enable a firewall when none is active (Debian/Ubuntu priority: `ufw -> firewalld -> nftables -> iptables`; RHEL/Fedora priority: `firewalld -> ufw -> nftables -> iptables`). |
+| `--auto-install-deps` | `false` | Automatically install missing `wireguard-tools` via `apt-get`/`dnf` (system mode only; RHEL/clones require CRB + EPEL enabled beforehand). |
 | `--force` | `false` | Archive existing `<iface>.conf` and `clients/` to `backups/<iface>-<timestamp>/` and re-initialize. |
 
 ### `wg-setup peer` Options
@@ -183,7 +250,7 @@ Global flags are accepted **before or after** any subcommand:
     - `--force`: Allow overwriting an existing regular file at `--output`.
     - `--qr`: Print a terminal QR code after creation.
     - `--qr-format {auto,utf8,ascii}`: QR encoding (default: `auto`, which selects UTF-8 when supported and otherwise ASCII).
-    - `--auto-install-deps`: Install missing `wireguard-tools` and/or `qrencode` (when `--qr` is passed) via `apt-get` (system mode only).
+    - `--auto-install-deps`: Install missing `wireguard-tools` and/or `qrencode` (when `--qr` is passed) via `apt-get`/`dnf` (system mode only; RHEL/clones require CRB + EPEL enabled beforehand).
   - *Note:* In `--non-interactive` mode when `--no-store-client-key` is active (via flag or server default), you must specify `--qr` and/or `--output`.
 - **`peer remove [name]`** (`name` required in `--non-interactive`):
   - `--yes`: Skip removal confirmation (required in `--non-interactive` mode). Unmanaged peers are not removed by `wg-setup`.
@@ -192,7 +259,7 @@ Global flags are accepted **before or after** any subcommand:
 - **`peer show [name]`** (`name` required in `--non-interactive`):
   - `--reveal-secrets`: Output plaintext `PrivateKey` and `PresharedKey` (requires TTY confirmation interactively, or `--non-interactive --reveal-secrets`). Masked by default.
 - **`peer qr [name]`** (`name` required in `--non-interactive`):
-  - `--qr-format {auto,utf8,ascii}` (default: `auto`), `--auto-install-deps` (installs missing `qrencode` via `apt-get` in system mode only).
+  - `--qr-format {auto,utf8,ascii}` (default: `auto`), `--auto-install-deps` (installs missing `qrencode` via `apt-get`/`dnf` in system mode only; RHEL/clones require CRB + EPEL enabled beforehand).
 
 ### Common Workflows
 
@@ -257,7 +324,7 @@ Before connecting, make sure **UDP port `51820`** (or your custom `--port`) is a
 
 ### Linux Client
 
-1. Install `wireguard-tools` (and `resolvconf` or `systemd-resolved` integration if your config includes a `DNS` entry).
+1. Install `wireguard-tools` (and `resolvconf`, `systemd-resolved`, or `NetworkManager` DNS integration if your config includes a `DNS` entry).
 2. Transfer `<peer>.conf` to `/etc/wireguard/wg0.conf` on the client with `0600` permissions:
    ```bash
    sudo install -m 0600 -o root -g root ./laptop.conf /etc/wireguard/wg0.conf
@@ -285,10 +352,10 @@ Before connecting, make sure **UDP port `51820`** (or your custom `--port`) is a
 | :--- | :--- |
 | **Interactive (default)** | Prompts for options, shows a plan summary with `[y] apply / [d] detailed preview / [N] cancel`, and asks for confirmation before changes or revealing plaintext keys. |
 | `--non-interactive` | No prompts. Exits with Exit `2` if required flags/arguments are missing (e.g., `peer remove` requires `--yes`). |
-| `--dry-run` | Prints the redacted execution plan and planned commands to `stdout` and exits `0`. Does not create files, run `apt-get`, or modify system state. Takes precedence over `--output-only`. |
-| `--output-only` *(or non-system `--config-dir`)* | Writes/updates WireGuard config files (`0700`/`0600`) only. Skips `root`/OS/kernel checks, `sysctl`, firewall, `systemd`, `apt-get`, and `wg syncconf`. |
+| `--dry-run` | Prints the redacted execution plan and planned commands to `stdout` and exits `0`. Does not create files, run `apt-get`/`dnf`, invoke `restorecon`, or modify system state. Takes precedence over `--output-only`. |
+| `--output-only` *(or non-system `--config-dir`)* | Writes/updates WireGuard config files (`0700`/`0600`) only. Skips `root`/OS/kernel checks, SSH/live route checks, `sysctl`, firewall, `systemd`, `apt-get`/`dnf`, SELinux `restorecon`, and `wg syncconf`. |
 
-- **`stdout` vs. `stderr`:** Primary data (`--dry-run` output, `peer list` table, `peer show` config, `peer qr` QR body) is written to `stdout`. Prompts, banners, warnings, errors, `apt-get` output, and rollback reports are written to `stderr`.
+- **`stdout` vs. `stderr`:** Primary data (`--dry-run` output, `peer list` table, `peer show` config, `peer qr` QR body) is written to `stdout`. Prompts, banners, warnings, errors, `apt-get`/`dnf` output, and rollback reports are written to `stderr`.
 - **Non-TTY Input Guards:** Running state-mutating commands or `--reveal-secrets` with non-TTY `stdin` without `--non-interactive` exits with Exit `2`. Read-only `peer list`, masked `peer show <name>`, and `peer qr <name>` (to a TTY `stdout`) can run without `--non-interactive`.
 
 ## Safety Mechanisms & Design Notes
@@ -296,9 +363,13 @@ Before connecting, make sure **UDP port `51820`** (or your custom `--port`) is a
 The behaviors below describe what the code is designed to do. They are best-effort safeguards and **not** a substitute for reviewing `--dry-run` output, auditing the code, or maintaining out-of-band server access.
 
 - **File Permissions:** `<config-dir>`, `clients/`, and `backups/` are created/checked with `0700` permissions. Server configs, client configs, temporary `wg syncconf` strip files, and rollback snapshots are opened with `0600` permissions and `O_NOFOLLOW` (rejecting symlinks, FIFOs, sockets, and devices).
-- **Secret Redaction & Piping:** `PrivateKey` and `PresharedKey` values are redacted as `***REDACTED***` in CLI logs, exception messages, and default `peer show` output (and shown as `<DRY_RUN_KEY>` in plan previews and `--dry-run` output). QR payloads are piped to `qrencode` via `stdin` rather than passed as command-line arguments.
-- **SSH Port Checks:** Inspects `sshd_config` (including recursive `Include` and `sshd_config.d/*.conf`), systemd `ssh.socket`, `ss -tlnp`, and `SSH_CONNECTION`. If a firewall change is requested and no SSH port is detected, execution stops until `--ssh-port` is supplied (or entered interactively). Because non-standard SSH setups can still differ, always verify detected ports in `--dry-run` or the confirmation prompt before applying firewall changes.
-- **Firewall Backends & NAT:** Supports `ufw`, `nftables`, and `iptables` (+`ip6tables`), inserting IPv4/IPv6 SSH allow rules at the top of input chains before allowing the WireGuard UDP port and forwarding/NAT traffic, and writes IP forwarding settings to `/etc/sysctl.d/99-wg-setup.conf`.
+- **Secret Redaction & Piping:** `PrivateKey` and `PresharedKey` values are redacted as `***REDACTED***` in CLI logs, exception messages, and default `peer show` output (`<NOT STORED ON SERVER>` for peers created with `--no-store-client-key`), while plan previews and `--dry-run` output use `<DRY_RUN_KEY>` (and `<DRY_RUN_SERVER_PUBLIC_KEY>` when `wg` is absent). QR payloads are piped to `qrencode` via `stdin` rather than passed as command-line arguments.
+- **SSH Port Checks:** Inspects `sshd_config` (including recursive `Include` and `sshd_config.d/*.conf`), systemd `ssh.socket` and `sshd.socket`, `ss -tlnp`, and `SSH_CONNECTION`. If a firewall change is requested and no SSH port is detected, execution stops until `--ssh-port` is supplied (or entered interactively). Because non-standard SSH setups can still differ, always verify detected ports in `--dry-run` or the confirmation prompt before applying firewall changes.
+- **Firewall Backends & NAT:**
+  - **Detection Priority:** `ufw -> firewalld -> nftables -> iptables -> none` (`firewalld` is checked before `nftables`/`iptables` because `firewalld` manages `table inet firewalld` under `nftables`). When no firewall is active and `--enable-firewall` is requested, selection follows OS-family priority (**Debian/Ubuntu:** `ufw -> firewalld -> nftables -> iptables`; **RHEL/Fedora:** `firewalld -> ufw -> nftables -> iptables`).
+  - **`firewalld` Hybrid Split Model:** `firewalld` manages `INPUT` (top-priority `priority="-32768"` rich rules for SSH ports plus the WireGuard UDP port across all active, default, and egress zones) and `FORWARD` (a dedicated zone `wg-setup-<iface>` and `ACCEPT` forwarding policy `wg-fwd-<iface>`—or collision-resistant `<=17`-char `wgz-...`/`wgf-...` names when `<iface>` is long or contains `.`/`+`—from the WireGuard zone to the egress zone, applied permanently and reloaded in Step 5 before Step 6 `wg-quick` starts). `<iface>.conf` uses a dedicated subnet-scoped `nft` NAT `PostUp`/`PostDown` table (falling back to `iptables`/`ip6tables` without redundant `FORWARD` rules), avoiding conflicts with `firewalld` reloads. When activating an inactive `firewalld`, rules are written via `firewall-offline-cmd` **before** `systemctl enable --now firewalld`.
+  - **OS Persistence & Forwarding:** IP forwarding is written to `/etc/sysctl.d/99-wg-setup.conf`. `nftables` persists to `/etc/sysconfig/nftables.conf` on RHEL/Fedora vs `/etc/nftables.conf` on Debian/Ubuntu. `iptables` persists via `/usr/libexec/iptables/iptables.init` (`ip6tables.init`) `save` on RHEL/Fedora (printing a `[WARN]` if absent, such as on RHEL 10) vs `netfilter-persistent save` on Debian/Ubuntu. In `--output-only` / non-system `--config-dir` mode, generated `<iface>.conf` files use the deterministic `iptables` NAT template.
+- **SELinux Context Preservation:** On SELinux-enabled hosts (`getenforce` is `Enforcing` or `Permissive`), `wg-setup` runs best-effort `restorecon` (if installed) on existing non-symlink system paths (`/etc/wireguard/*`, `/etc/sysctl.d/99-wg-setup.conf`, `/etc/sysconfig/nftables.conf`, `/etc/firewalld/*`) after creating or restoring files in live system mode only. `restorecon` is never invoked in `--dry-run`, `--output-only`, or non-system `--config-dir` modes; if `restorecon` is not installed it is skipped silently, and if it fails or returns non-zero a non-fatal `[WARN]` is written to `stderr`.
 - **Managed Files Layout:**
   ```text
   /etc/wireguard/                      # 0700
@@ -312,9 +383,10 @@ The behaviors below describe what the code is designed to do. They are best-effo
 ## Rollback & Backups
 
 - **Undo Stack (LIFO):** During `init`, `peer add`, and `peer remove`, mutating steps register compensating rollback actions (config/client snapshots, `sysctl`, firewall snapshots, and `systemd`/interface state). On error or `Ctrl+C` (`SIGINT`), `SIGINT` is temporarily deferred while the tool attempts to roll back changes in reverse order and prints a 7-bit ASCII checkpoint report to `stderr`.
+  - **`firewalld` & `nftables` Rollback Safety:** `/etc/firewalld/` XML snapshots preserve directory (`0750`) and file (`0644`/`0640`) permissions and clean up newly created `.xml`/`.xml.old` files without deleting pre-existing SSH/WG rules. When rolling back newly enabled `firewalld` or `nftables` (`NONE -> FIREWALLD|NFTABLES`), the service is stopped/disabled (`systemctl disable --now`) **before** restoring persistence files and runtime state.
 - **Rollback Limitations:** Rollback is best-effort and cannot cover every external failure mode. If rollback fails (Exit `6`), inspect `stderr` for preserved snapshot/backup paths and recover manually.
 - **Re-Initialization Archives:** Running `init --force` archives the previous `<iface>.conf` and `clients/` into `<config-dir>/backups/<iface>-<timestamp>/` (`0700`/`0600`). These archives are kept on disk even if re-initialization later fails and rolls back.
-- **Note on `--auto-install-deps`:** System packages installed via `apt-get` are not uninstalled during rollback and are reported as `[NOT TOUCHED]`.
+- **Note on `--auto-install-deps`:** System packages installed via `apt-get` or `dnf` are not uninstalled during rollback and are reported as `[NOT TOUCHED]`.
 
 ## Exit Codes
 
@@ -323,7 +395,7 @@ The behaviors below describe what the code is designed to do. They are best-effo
 | `0` | Success (including `--dry-run`, `--output-only`, read-only queries, and skipping optional first-peer creation). |
 | `1` | Unexpected runtime error. |
 | `2` | CLI syntax, argument, or input validation error (invalid CIDR/port/name, `full` + `--allowed-ips`, non-TTY guard, missing `--yes` on non-interactive `peer remove`, unsafe `--output` target). |
-| `3` | Pre-flight environment, privilege, or dependency error (missing `root`, unsupported OS/kernel/TUN, missing `wg`/`qrencode`, or `apt-get` failure). |
+| `3` | Pre-flight environment, privilege, or dependency error (missing `root`, unsupported OS/kernel/TUN, missing NAT tools in system mode, missing `wg`/`qrencode`, or `apt-get`/`dnf` failure including unenabled CRB/EPEL repositories on RHEL/clones). |
 | `4` | Safeguard block, state conflict, or user cancellation (existing config without `--force`, SSH port undetected when modifying firewall, subnet conflict, IP pool exhausted, duplicate/unknown peer, unstored client key, or `[n]` cancel). |
 | `5` | Execution or verification failed, and Undo Stack rollback completed without reported errors. |
 | `6` | Execution/verification (or `SIGINT`) failed, and **rollback partially or completely failed** — check `stderr` for preserved snapshot/backup paths and manual recovery steps. |
@@ -335,12 +407,20 @@ The behaviors below describe what the code is designed to do. They are best-effo
   - Verify your cloud provider's security group or router forwards **UDP `51820`** (or your custom `--port`) to the server.
   - Check that the server `Endpoint` hostname/IP in the client `.conf` matches your server's reachable public IP.
   - On the server, verify the interface is up: `sudo wg show` and `sudo systemctl status wg-quick@wg0`.
+  - If using `firewalld`, verify active zones and the forwarding policy: `sudo firewall-cmd --get-active-zones` and `sudo firewall-cmd --info-policy=wg-fwd-wg0`.
+- **EL9 Python version error (default `/usr/bin/python3` is 3.9):**
+  - Install AppStream Python 3.11 (or 3.12): `sudo dnf install -y python3.11`, then create your virtual environment with `python3.11 -m venv` or run `PYTHONPATH=src python3.11 -m wg_setup`.
+- **`dnf install` fails on RHEL/clones (`No match for argument: wireguard-tools` / `qrencode`, Exit `3`):**
+  - `wg-setup` intentionally does not auto-enable third-party repositories. Enable CRB and EPEL manually using the commands in [System Prerequisites by Distribution](#system-prerequisites-by-distribution) (for Rocky/Alma/CentOS Stream: `sudo dnf config-manager --set-enabled crb && sudo dnf install -y epel-release`; for RHEL: `subscription-manager` CRB + `epel-release-latest-<9|10>.noarch.rpm`; for Oracle Linux: `ol<9|10>_codeready_builder` + `oracle-epel-release-el<9|10>`), then retry.
 - **SSH port undetected during `init` (Exit `4`):**
-  - Pass your SSH port explicitly with `--ssh-port <port>` (for example, `sudo wg-setup init --ssh-port 2222`).
+  - Pass your SSH port explicitly with `--ssh-port <port>` (for example, `sudo wg-setup init --ssh-port 2222`). On RHEL/Fedora and Ubuntu 24.04+, check `systemctl status sshd.socket` or `ssh.socket` if using socket activation.
 - **`sudo: wg-setup: command not found` after `pipx` or user `venv` install:**
   - `sudo` uses `secure_path`. Symlink `wg-setup` into `/usr/local/bin/wg-setup` (see Option 1 above) or run `sudo "$(which wg-setup)"`.
 - **`qrencode` not found (Exit `3`):**
-  - Install it via `sudo apt-get install -y qrencode` or pass `--auto-install-deps` in system mode.
+  - Install it via `sudo apt-get install -y qrencode` (Debian/Ubuntu) or `sudo dnf install -y qrencode` (RHEL/clones with CRB+EPEL enabled, or Fedora), or pass `--auto-install-deps` in system mode.
+- **Warning about firewall persistence or SELinux `restorecon` on RHEL/Fedora:**
+  - If `iptables` is used without `iptables-services` (for example on RHEL 10, where `/usr/libexec/iptables/iptables.init` is absent), or if `nftables.service` is disabled, rules apply in memory with a `[WARN]` to `stderr`; enable `nftables.service` or use `firewalld` for persistent rules.
+  - If `restorecon` (`policycoreutils`) is not installed on an SELinux host, context relabeling is skipped silently; if `restorecon` fails or returns non-zero, `wg-setup` emits a non-fatal `[WARN]`. You can verify or restore labels manually with `ls -Z /etc/wireguard` and `sudo restorecon -R /etc/wireguard`.
 - **`peer qr` or `peer show --reveal-secrets` fails with Exit `4`:**
   - The peer was created with `--no-store-client-key`, so its `PrivateKey` was not saved on the server. To issue a new key, remove and re-add the peer.
 - **Warning about unsynced interface after `peer add` / `peer remove`:**
@@ -348,7 +428,7 @@ The behaviors below describe what the code is designed to do. They are best-effo
 
 ## Development & Testing
 
-The test suite uses isolated temporary directories (`--config-dir`) and mock command runners so it runs without `sudo` and without modifying the host system:
+The test suite uses isolated temporary directories (`--config-dir`) and mock command runners so it runs without `sudo` and without modifying the host system (on **EL9**, use `python3.11 -m venv .venv`):
 
 ```bash
 python3 -m venv .venv

@@ -4,17 +4,17 @@
 - **Goal:** A reusable CLI tool to easily deploy a WireGuard VPN server on Linux servers and add, remove, and issue QR codes for peers (clients).
 - **Non-Goals (Not Implemented for Now):** Web UI dashboard, Windows server support, multi-VPN hub-and-spoke clustering.
 
-## 2. Current Milestone (`v0.2.0` — RHEL/Fedora Family Support) [Locked Until Milestone Completion: Agents MUST NOT Modify Milestone Goals]
+## 2. Current Milestone (`v0.2.0` — RHEL/Fedora Family Support — Completed) [Locked Until Milestone Completion: Agents MUST NOT Modify Milestone Goals]
 > **Scope Lock Policy:** Agents MUST NOT modify, weaken, or remove the goals or completion criteria of any active or planned milestone below prior to milestone completion without explicit user approval. Agents may only update task checkboxes upon verified completion.
 
-- **Current Release Baseline:** `v0.1.0` (`M1`–`M13` completed; 232 tests / 441 subtests passing); `M14`–`M17` completed (262 tests passing).
-- **Active Milestone:** `M18` (Ready for cross-OS audit & `v0.2.0` release finalization).
-
-### M18: Cross-OS Audit, Documentation & `v0.2.0` Release Finalization *(Active — Goals Locked)*
-- [ ] Conduct an independent `auditor` pass across all modified and cross-OS scopes (host safety, `0700`/`0600` permissions, SSH lockout prevention, `firewalld`/`nftables`/`iptables` rollback ordering, SELinux isolation, and `SPEC.md` compliance) and resolve all `P0`/`P1`/`P2` findings.
-- [ ] Update `README.md` (supported OS matrix, EL9 Python 3.11/3.12 & EPEL/CRB prerequisites, `dnf`, `firewalld`, SELinux notes), bump package version to `0.2.0` in `pyproject.toml`, `src/wg_setup/__init__.py`, and `tests/unit/test_models.py`, verify isolated wheel install + entrypoint smoke checks, and confirm 100% test pass rate with host unmodified.
+- **Current Release Baseline:** `v0.2.0` (`M1`–`M18` completed; 281 tests / 591 subtests passing, host unmodified).
+- **Active Milestone:** None (`v0.2.0` completed; ready for next milestone planning).
 
 ## 3. Completed Milestones
+
+### M18: Cross-OS Audit, Documentation & `v0.2.0` Release Finalization *(Completed)*
+- [x] Conduct an independent `auditor` pass across all modified and cross-OS scopes (host safety, `0700`/`0600` permissions, SSH lockout prevention, `firewalld`/`nftables`/`iptables` rollback ordering, SELinux isolation, and `SPEC.md` compliance) and resolve all `P0`/`P1`/`P2` findings.
+- [x] Update `README.md` (supported OS matrix, EL9 Python 3.11/3.12 & EPEL/CRB prerequisites, `dnf`, `firewalld`, SELinux notes), bump package version to `0.2.0` in `pyproject.toml`, `src/wg_setup/__init__.py`, and `tests/unit/test_models.py`, verify isolated wheel install + entrypoint smoke checks, and confirm 100% test pass rate (281 passed, 591 subtests passed) with host unmodified and independent `reviewer` PASS.
 
 ### M17: Service Pipeline, Interactive Prompts, CLI Help & Cross-OS E2E Tests *(Completed)*
 - [x] Updated `service.py` (`_resolve_init_firewall_and_nat` `has_firewalld` checks/messages, `preflight_init`/`build_init_plan` `has_firewalld`/`firewalld_active`/`os_family`/`paths` propagation, v0.2.0 dry-run supported-OS requirement text, OS-aware `apt-get`/`dnf` Plan package commands for `init`/`peer add`, and system-mode-only existing-path SELinux `restorecon` wiring across `execute_init`/`execute_peer_add`/`execute_peer_remove`), `prompts.py` (all 5 `apt-get`/`dnf` dependency prompts), and `cli.py` (all 3 `--auto-install-deps` `--help` strings) while preserving Ubuntu/Debian behavior and 7-bit ASCII/stream-separation invariants.

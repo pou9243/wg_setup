@@ -3884,6 +3884,42 @@ class TestM18AuditRemediation(unittest.TestCase):
                 check=True,
             )
 
+    def test_m18_phase_a_init_plan_ipv6_endpoint_and_ssh_ports_formatting(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            runner = make_standard_runner(
+                has_firewalld=True,
+                firewalld_active=True,
+                ssh_ports=(22, 2222),
+            )
+            system = make_system_adapter(
+                root,
+                runner,
+                is_root=True,
+                os_id="rocky",
+                os_version="9.4",
+                ssh_ports=(22, 2222),
+            )
+            ctx = ExecutionContext.create(
+                system=system,
+                stdout=io.StringIO(),
+                stderr=io.StringIO(),
+                non_interactive=True,
+                dry_run=True,
+            )
+            options = InitOptions(endpoint="2001:db8::1", port=51820)
+            preflight = preflight_init(ctx, options)
+            plan = build_init_plan(ctx, options, preflight)
+
+            self.assertIn("Endpoint: [2001:db8::1]:51820", plan.execution_plan.summary_lines)
+            fw_steps = [s for s in plan.execution_plan.steps if s.step_id == "firewall"]
+            self.assertEqual(len(fw_steps), 1)
+            self.assertEqual(
+                fw_steps[0].description,
+                "Configure firewalld firewall rules (SSH ports 22, 2222, UDP 51820)",
+            )
+            self.assertNotIn("[22, 2222]", fw_steps[0].description)
+
 
 if __name__ == "__main__":
     unittest.main()

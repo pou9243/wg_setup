@@ -1020,6 +1020,25 @@ class TestM12CliAuditRegressions(unittest.TestCase):
                 any("epel" in " ".join(c.args) or "config-manager" in " ".join(c.args) for c in runner_epel.calls)
             )
 
+    def test_m18_phase_a_output_only_help_mentions_pkg_install_and_selinux(self) -> None:
+        expected = (
+            "Generate WireGuard configs only "
+            "(skip sysctl, firewall, systemd, pkg install, SELinux, sync)."
+        )
+        parser = build_parser()
+        output_only_help = next(
+            a.help for a in parser._actions if "--output-only" in a.option_strings
+        )
+        self.assertEqual(output_only_help, expected)
+
+        out_h = EncodedStringIO()
+        err_h = EncodedStringIO()
+        rc_h = main(["--help"], stdout=out_h, stderr=err_h)
+        self.assertEqual(rc_h, 0)
+        self.assertEqual(err_h.getvalue(), "")
+        self.assertIn(expected, " ".join(out_h.getvalue().split()))
+        assert_pure_ascii_7bit(out_h.getvalue())
+
 
 if __name__ == "__main__":
     unittest.main()

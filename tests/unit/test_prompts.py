@@ -2517,6 +2517,39 @@ class TestM17RhelPromptsAndFirewalld(unittest.TestCase):
             )
             self.assertIn(("systemctl", "enable", "--now", "firewalld"), [c.args for c in runner_off.calls])
 
+    def test_m18_phase_a_output_only_peer_add_missing_wg_package_wording(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            runner = make_standard_runner(wg_installed=False)
+            system = make_system_adapter(
+                root / "sys",
+                runner,
+                is_root=False,
+                os_id="rocky",
+                os_version="9.4",
+            )
+            custom_dir = root / "custom-wg"
+            out, err = io.StringIO(), io.StringIO()
+            ctx = ExecutionContext.create(
+                config_dir=custom_dir,
+                system=system,
+                stdout=out,
+                stderr=err,
+            )
+            _write_sample_server(ctx, with_peer=False)
+            io_obj = PromptIO(
+                stdin=io.StringIO(""),
+                stdout=out,
+                stderr=err,
+                stdin_is_tty=True,
+                stdout_is_tty=True,
+            )
+            with self.assertRaises(WgEnvironmentError) as exc_ctx:
+                run_interactive_peer_add(ctx, io=io_obj)
+            self.assertEqual(exc_ctx.exception.exit_code, ExitCode.ENV_ERROR)
+            self.assertIn("Missing required package(s) (wireguard-tools).", str(exc_ctx.exception))
+            self.assertNotIn("Install via", err.getvalue())
+
 
 if __name__ == "__main__":
     unittest.main()

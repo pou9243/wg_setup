@@ -82,6 +82,7 @@ from .models import (
     ValidationError,
     WgEnvironmentError,
     WgSetupError,
+    format_endpoint_address,
     validate_allowed_ips_csv,
     validate_dns_csv,
     validate_endpoint,
@@ -1797,13 +1798,14 @@ def build_init_plan(
             )
         )
         assert fw_plan is not None
+        ssh_display = ", ".join(str(p) for p in merged_ssh_ports) if merged_ssh_ports else "none"
         if fw_plan.modify_firewall:
             steps.append(
                 PlanStep(
                     step_id="firewall",
                     description=(
                         f"Configure {fw_plan.target_backend.value} firewall rules "
-                        f"(SSH ports {merged_ssh_ports}, UDP {port})"
+                        f"(SSH ports {ssh_display}, UDP {port})"
                     ),
                     commands=list(fw_plan.commands_preview),
                 )
@@ -1852,7 +1854,7 @@ def build_init_plan(
         + (" (dry-run)" if ctx.dry_run else ""),
         f"Interface: {ctx.interface_name} (UDP port {port})",
         f"Config path: {ctx.config_path} (0600) under {ctx.config_dir} (0700)",
-        f"Endpoint: {endpoint}:{port}",
+        f"Endpoint: {format_endpoint_address(endpoint, port)}",
         f"IPv4 subnet: {ipv4_cidr}"
         + (f", IPv6 subnet: {ipv6_cidr}" if ipv6_cidr else ""),
         f"Tunnel mode: {tunnel_mode.value} (AllowedIPs: {', '.join(resolved_allowed_ips)})",
