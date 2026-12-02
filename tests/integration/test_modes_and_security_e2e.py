@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from collections.abc import Sequence
 import os
 from pathlib import Path
 import subprocess
@@ -17,6 +18,7 @@ from tests.conftest import (  # noqa: E402
     EncodedStringIO,
     PEER1_PRIV,
     PEER1_PSK,
+    RecordedCall,
     SERVER_PRIV,
     assert_file_mode,
     assert_no_secrets_leaked,
@@ -41,6 +43,42 @@ from wg_setup.system import CommandResult  # noqa: E402
 
 
 class TestModesAndSecurityE2E(unittest.TestCase):
+    def _assert_dry_run_calls_readonly(self, calls: Sequence[RecordedCall]) -> None:
+        """Verify dry-run delegated only read-only probes with zero mutating commands."""
+        for call in calls:
+            args = call.args
+            cmd0 = args[0]
+            self.assertNotIn(
+                cmd0,
+                ("apt-get", "dnf", "firewall-offline-cmd", "restorecon", "sysctl"),
+            )
+            if cmd0 == "systemctl":
+                self.assertIn(args[1], ("show", "is-active", "is-enabled"))
+            elif cmd0 == "firewall-cmd":
+                self.assertNotIn("--permanent", args)
+                self.assertNotIn("--reload", args)
+                self.assertFalse(
+                    any(
+                        tok.startswith(
+                            (
+                                "--new-",
+                                "--add-",
+                                "--remove-",
+                                "--delete-",
+                                "--change-",
+                                "--set-",
+                                "--enable-",
+                                "--disable-",
+                            )
+                        )
+                        for tok in args
+                    )
+                )
+            elif cmd0 == "nft":
+                self.assertIn(args[1:], (("list", "ruleset"), ("-j", "list", "ruleset")))
+            elif cmd0 in ("iptables", "ip6tables"):
+                self.assertEqual(args[1:], ("-S",))
+
     def test_dry_run_precedence_and_no_files_or_mutations_e2e(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
@@ -66,6 +104,7 @@ class TestModesAndSecurityE2E(unittest.TestCase):
                 stdin=EncodedStringIO("", is_tty=False),
                 stdout=out_sys,
                 stderr=err_sys,
+                env={},
             )
             self.assertEqual(code_sys, 0, err_sys.getvalue())
             self.assertIn("[DRY-RUN: requires root privileges (sudo)]", out_sys.getvalue())
@@ -79,6 +118,106 @@ class TestModesAndSecurityE2E(unittest.TestCase):
             self.assertIn(DRY_RUN_KEY_PLACEHOLDER, out_sys.getvalue())
             self.assertFalse(sys_adapter.paths.default_config_dir.exists())
             assert_pure_ascii_7bit(out_sys.getvalue())
+
+            # 1a) Fedora rawhide live mode exits 3 (unsupported OS)
+            runner_rawhide_live = make_standard_runner(public_ip="93.184.216.77")
+            sys_rawhide_live = make_system_adapter(
+                root / "rawhide-live",
+                runner_rawhide_live,
+                is_root=True,
+                tun_available=True,
+                os_id="fedora",
+                os_version="rawhide",
+            )
+            out_rh_live, err_rh_live = EncodedStringIO(), EncodedStringIO()
+            code_rh_live = main(
+                ["init", "--non-interactive", "--endpoint", "203.0.113.77"],
+                system=sys_rawhide_live,
+                stdin=EncodedStringIO("", is_tty=False),
+                stdout=out_rh_live,
+                stderr=err_rh_live,
+                env={},
+            )
+            self.assertEqual(code_rh_live, int(ExitCode.ENV_ERROR), err_rh_live.getvalue())
+            self.assertEqual(out_rh_live.getvalue(), "")
+            self.assertIn("Unsupported operating system: fedora rawhide.", err_rh_live.getvalue())
+            self.assertIn("Fedora 40+", err_rh_live.getvalue())
+            assert_pure_ascii_7bit(err_rh_live.getvalue())
+            self.assertFalse(sys_rawhide_live.paths.default_config_dir.exists())
+            self.assertEqual(runner_rawhide_live.calls, [])
+
+            # 1a-el8) EL8 matrix: --dry-run exits 0 with warning preview; live mode exits 3
+            for el8_id, el8_ver in (
+                ("rhel", "8.9"),
+                ("rocky", "8.10"),
+                ("almalinux", "8.10"),
+                ("ol", "8.9"),
+                ("centos", "8"),
+            ):
+                el8_slug = f"el8-{el8_id}-{el8_ver}"
+                runner_el8_dry = make_standard_runner(public_ip="93.184.216.79")
+                sys_el8_dry = make_system_adapter(
+                    root / f"{el8_slug}-dry",
+                    runner_el8_dry,
+                    is_root=True,
+                    tun_available=True,
+                    os_id=el8_id,
+                    os_version=el8_ver,
+                )
+                out_el8_dry, err_el8_dry = EncodedStringIO(), EncodedStringIO()
+                code_el8_dry = main(
+                    ["init", "--non-interactive", "--dry-run"],
+                    system=sys_el8_dry,
+                    stdin=EncodedStringIO("", is_tty=False),
+                    stdout=out_el8_dry,
+                    stderr=err_el8_dry,
+                    env={},
+                )
+                self.assertEqual(code_el8_dry, 0, f"{el8_id} {el8_ver}: {err_el8_dry.getvalue()}")
+                self.assertIn(
+                    "[DRY-RUN: requires supported OS (Ubuntu 22.04/24.04, Debian 12, "
+                    "RHEL/Rocky/AlmaLinux/Oracle Linux/CentOS Stream 9/10, Fedora 40+)]",
+                    out_el8_dry.getvalue(),
+                )
+                assert_pure_ascii_7bit(out_el8_dry.getvalue())
+                assert_pure_ascii_7bit(err_el8_dry.getvalue())
+                self.assertFalse(sys_el8_dry.paths.default_config_dir.exists())
+
+                runner_el8_live = make_standard_runner(public_ip="93.184.216.79")
+                sys_el8_live = make_system_adapter(
+                    root / f"{el8_slug}-live",
+                    runner_el8_live,
+                    is_root=True,
+                    tun_available=True,
+                    os_id=el8_id,
+                    os_version=el8_ver,
+                )
+                out_el8_live, err_el8_live = EncodedStringIO(), EncodedStringIO()
+                code_el8_live = main(
+                    ["init", "--non-interactive", "--endpoint", "203.0.113.79"],
+                    system=sys_el8_live,
+                    stdin=EncodedStringIO("", is_tty=False),
+                    stdout=out_el8_live,
+                    stderr=err_el8_live,
+                    env={},
+                )
+                self.assertEqual(
+                    code_el8_live,
+                    int(ExitCode.ENV_ERROR),
+                    f"{el8_id} {el8_ver}: {err_el8_live.getvalue()}",
+                )
+                self.assertEqual(out_el8_live.getvalue(), "")
+                self.assertIn(
+                    f"Unsupported operating system: {el8_id} {el8_ver}.",
+                    err_el8_live.getvalue(),
+                )
+                self.assertIn(
+                    "RHEL/Rocky/AlmaLinux/Oracle Linux/CentOS Stream 9/10",
+                    err_el8_live.getvalue(),
+                )
+                assert_pure_ascii_7bit(err_el8_live.getvalue())
+                self.assertFalse(sys_el8_live.paths.default_config_dir.exists())
+                self.assertEqual(runner_el8_live.calls, [])
 
             # 1b) Rocky 9 --dry-run with firewalld + dnf + SELinux Enforcing executes zero mutating commands
             fwd_dry_dir = root / "rocky-dry-root" / "etc" / "firewalld"
@@ -113,6 +252,7 @@ class TestModesAndSecurityE2E(unittest.TestCase):
                 stdin=EncodedStringIO("", is_tty=False),
                 stdout=out_rd,
                 stderr=err_rd,
+                env={},
             )
             self.assertEqual(code_rd, 0, err_rd.getvalue())
             self.assertIn("dnf install -y -q wireguard-tools", out_rd.getvalue())
@@ -120,27 +260,60 @@ class TestModesAndSecurityE2E(unittest.TestCase):
             self.assertNotIn("apt-get", out_rd.getvalue())
             self.assertFalse(sys_rocky_dry.paths.default_config_dir.exists())
             self.assertFalse(fwd_dry_dir.exists())
-            for call in runner_rocky_dry.calls:
-                cmd0 = call.args[0]
-                self.assertNotIn(
-                    cmd0,
-                    ("apt-get", "dnf", "firewall-offline-cmd", "restorecon", "sysctl"),
-                )
-                if cmd0 == "systemctl":
-                    self.assertIn(call.args[1], ("show", "is-active", "is-enabled"))
-                elif cmd0 == "firewall-cmd":
-                    self.assertNotIn("--permanent", call.args)
-                    self.assertNotIn("--reload", call.args)
-                    self.assertFalse(
-                        any(
-                            tok.startswith(("--new-", "--add-", "--change-", "--set-"))
-                            for tok in call.args
-                        )
-                    )
-                elif cmd0 == "nft":
-                    self.assertIn(call.args[1:], (("list", "ruleset"), ("-j", "list", "ruleset")))
-                elif cmd0 in ("iptables", "ip6tables"):
-                    self.assertEqual(call.args[1:], ("-S",))
+            self._assert_dry_run_calls_readonly(runner_rocky_dry.calls)
+
+            # 1c) Rocky 9 active FIREWALLD --dry-run delegates read-only firewall-cmd queries with zero mutations
+            fwd_act_dry_dir = root / "rocky-active-dry-root" / "etc" / "firewalld"
+            runner_rocky_act_dry = make_standard_runner(
+                wg_installed=True,
+                qrencode_installed=True,
+                has_firewalld=True,
+                firewalld_active=True,
+                firewalld_default_zone="public",
+                firewalld_active_zones={"public": ["eth0"], "trusted": []},
+                firewalld_dir=fwd_act_dry_dir,
+                has_nft=True,
+                selinux_mode="Enforcing",
+                has_restorecon=True,
+                public_ip="93.184.216.80",
+                ssh_ports=(22,),
+            )
+            sys_rocky_act_dry = make_system_adapter(
+                root / "rocky-active-dry-root",
+                runner_rocky_act_dry,
+                is_root=True,
+                os_id="rocky",
+                os_version="9.4",
+                ssh_ports=(22,),
+            )
+            out_rad, err_rad = EncodedStringIO(), EncodedStringIO()
+            code_rad = main(
+                ["init", "--non-interactive", "--dry-run"],
+                system=sys_rocky_act_dry,
+                stdin=EncodedStringIO("", is_tty=False),
+                stdout=out_rad,
+                stderr=err_rad,
+                env={},
+            )
+            self.assertEqual(code_rad, 0, err_rad.getvalue())
+            self.assertIn("Firewall: firewalld (modify)", out_rad.getvalue())
+            self.assertIn("firewall-cmd --permanent", out_rad.getvalue())
+            self.assertIn("firewall-cmd --reload", out_rad.getvalue())
+            self.assertNotIn("firewall-offline-cmd", out_rad.getvalue())
+            assert_pure_ascii_7bit(out_rad.getvalue())
+            assert_pure_ascii_7bit(err_rad.getvalue())
+            self.assertFalse(sys_rocky_act_dry.paths.default_config_dir.exists())
+            self.assertFalse(fwd_act_dry_dir.exists())
+
+            fwd_act_calls = [
+                call.args
+                for call in runner_rocky_act_dry.calls
+                if call.args and call.args[0] == "firewall-cmd"
+            ]
+            self.assertIn(("firewall-cmd", "--state"), fwd_act_calls)
+            self.assertIn(("firewall-cmd", "--get-default-zone"), fwd_act_calls)
+            self.assertIn(("firewall-cmd", "--get-active-zones"), fwd_act_calls)
+            self._assert_dry_run_calls_readonly(runner_rocky_act_dry.calls)
 
             # 2) --dry-run overrides implicit & explicit --output-only (missing wg/qrencode still Exit 0!)
             custom_dir = root / "dry-custom"

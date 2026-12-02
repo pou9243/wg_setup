@@ -22,6 +22,7 @@ if str(_REPO_ROOT) not in sys.path:
     sys.path.insert(0, str(_REPO_ROOT))
 
 from tests.conftest import (  # noqa: E402
+    MockRunner as ConftestMockRunner,
     make_standard_runner,
     make_system_adapter,
     write_sample_server,
@@ -714,10 +715,13 @@ class TestInitPipelineAndRollbacks(unittest.TestCase):
             runner.set_response(["sysctl", "-p", str(root / "etc/sysctl.d/99-wg-setup.conf")], CommandResult(("sysctl",), 1, "", "sysctl error"))
             sys_adapter = _make_system_adapter(root, runner)
             stderr = io.StringIO()
-            ctx = ExecutionContext.create(system=sys_adapter, stderr=stderr, non_interactive=True)
+            ctx = ExecutionContext.create(system=sys_adapter, stderr=stderr, non_interactive=True, env={})
             with self.assertRaises(WgRollbackSucceededError) as err_ctx:
                 run_init(ctx, InitOptions())
             self.assertEqual(err_ctx.exception.exit_code, ExitCode.ROLLBACK_OK)
+            self.assertEqual([cp.name for cp in err_ctx.exception.checkpoints], ["restore_files"])
+            self.assertEqual([cp.status for cp in err_ctx.exception.checkpoints], [UndoStatus.ROLLED_BACK])
+            self.assertIn(("sysctl", "--system"), [c.args for c in runner.calls])
             self.assertFalse(ctx.config_dir.exists())
             self.assertIn("[ROLLED BACK]", stderr.getvalue())
 
@@ -728,10 +732,19 @@ class TestInitPipelineAndRollbacks(unittest.TestCase):
             runner.set_response(["iptables", "-P", "INPUT", "DROP"], CommandResult(("iptables",), 1, "", "fw fail"))
             sys_adapter = _make_system_adapter(root, runner)
             stderr = io.StringIO()
-            ctx = ExecutionContext.create(system=sys_adapter, stderr=stderr, non_interactive=True)
+            ctx = ExecutionContext.create(system=sys_adapter, stderr=stderr, non_interactive=True, env={})
             with self.assertRaises(WgRollbackSucceededError) as err_ctx:
                 run_init(ctx, InitOptions(enable_firewall=True))
             self.assertEqual(err_ctx.exception.exit_code, ExitCode.ROLLBACK_OK)
+            self.assertEqual(
+                [cp.name for cp in err_ctx.exception.checkpoints],
+                ["firewall", "sysctl", "restore_files"],
+            )
+            self.assertTrue(all(cp.status == UndoStatus.ROLLED_BACK for cp in err_ctx.exception.checkpoints))
+            call_args = [c.args for c in runner.calls]
+            self.assertIn(("iptables-restore",), call_args)
+            self.assertIn(("sysctl", "--system"), call_args)
+            self.assertLess(call_args.index(("iptables-restore",)), call_args.index(("sysctl", "--system")))
             self.assertFalse(ctx.config_dir.exists())
             self.assertFalse(sys_adapter.paths.sysctl_conf_path.exists())
 
@@ -742,10 +755,19 @@ class TestInitPipelineAndRollbacks(unittest.TestCase):
             runner.set_response(["systemctl", "enable", "--now", "wg-quick@wg0"], CommandResult(("systemctl",), 1, "", "systemd fail"))
             sys_adapter = _make_system_adapter(root, runner)
             stderr = io.StringIO()
-            ctx = ExecutionContext.create(system=sys_adapter, stderr=stderr, non_interactive=True)
+            ctx = ExecutionContext.create(system=sys_adapter, stderr=stderr, non_interactive=True, env={})
             with self.assertRaises(WgRollbackSucceededError) as err_ctx:
                 run_init(ctx, InitOptions(enable_firewall=True))
             self.assertEqual(err_ctx.exception.exit_code, ExitCode.ROLLBACK_OK)
+            self.assertEqual(
+                [cp.name for cp in err_ctx.exception.checkpoints],
+                ["service_start", "firewall", "sysctl", "restore_files"],
+            )
+            self.assertTrue(all(cp.status == UndoStatus.ROLLED_BACK for cp in err_ctx.exception.checkpoints))
+            call_args = [c.args for c in runner.calls]
+            self.assertIn(("iptables-restore",), call_args)
+            self.assertIn(("sysctl", "--system"), call_args)
+            self.assertLess(call_args.index(("iptables-restore",)), call_args.index(("sysctl", "--system")))
             self.assertFalse(ctx.config_dir.exists())
 
         # 4. Verify (wg show) failure rolls back Step 6 -> Step 5 -> Step 4 -> Step 3 in LIFO order.
@@ -754,11 +776,24 @@ class TestInitPipelineAndRollbacks(unittest.TestCase):
             runner = _standard_system_runner(iface_up=False)
             sys_adapter = _make_system_adapter(root, runner)
             stderr = io.StringIO()
-            ctx = ExecutionContext.create(system=sys_adapter, stderr=stderr, non_interactive=True)
+            ctx = ExecutionContext.create(system=sys_adapter, stderr=stderr, non_interactive=True, env={})
             with self.assertRaises(WgRollbackSucceededError) as err_ctx:
                 run_init(ctx, InitOptions(enable_firewall=True))
             self.assertEqual(err_ctx.exception.exit_code, ExitCode.ROLLBACK_OK)
-            self.assertIn(("systemctl", "disable", "--now", "wg-quick@wg0"), [c.args for c in runner.calls])
+            self.assertEqual(
+                [cp.name for cp in err_ctx.exception.checkpoints],
+                ["service_start", "firewall", "sysctl", "restore_files"],
+            )
+            self.assertTrue(all(cp.status == UndoStatus.ROLLED_BACK for cp in err_ctx.exception.checkpoints))
+            call_args = [c.args for c in runner.calls]
+            self.assertIn(("systemctl", "disable", "--now", "wg-quick@wg0"), call_args)
+            self.assertIn(("iptables-restore",), call_args)
+            self.assertIn(("sysctl", "--system"), call_args)
+            idx_svc_rb = call_args.index(("systemctl", "disable", "--now", "wg-quick@wg0"))
+            idx_ipt_rb = call_args.index(("iptables-restore",))
+            idx_sys_rb = call_args.index(("sysctl", "--system"))
+            self.assertLess(idx_svc_rb, idx_ipt_rb)
+            self.assertLess(idx_ipt_rb, idx_sys_rb)
             self.assertFalse(ctx.config_dir.exists())
 
     def test_init_force_was_up_false_was_enabled_true_rollback_and_archive_preserved(self) -> None:
@@ -3132,6 +3167,722 @@ class TestM17ServiceRhelFirewalldAndSelinux(unittest.TestCase):
                     c.args for c in runner_g.calls if c.args and c.args[0] in ("restorecon", "getenforce")
                 ]
                 self.assertEqual(forbidden, [], f"Unexpected SELinux call in {label}: {forbidden}")
+
+    def test_m17_firewalld_and_rhel_nftables_undostack_rollbacks(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+
+            # (1) Rocky 9 NONE -> FIREWALLD fails mid-apply at Step 5 (systemctl enable --now firewalld rc=1).
+            root1 = root / "rocky-fwd-inactive"
+            fwd_dir1 = SystemPaths.under_root(root1).firewalld_dir
+            ensure_secure_dir(fwd_dir1, mode=0o750)
+            ensure_secure_dir(fwd_dir1 / "zones", mode=0o750)
+            public_xml1 = fwd_dir1 / "zones" / "public.xml"
+            public_xml1.write_text("<zone><short>Public</short></zone>\n", encoding="utf-8")
+            os.chmod(public_xml1, 0o644)
+
+            runner1 = make_standard_runner(
+                has_firewalld=True,
+                firewalld_active=False,
+                firewalld_dir=fwd_dir1,
+                has_nft=True,
+                selinux_mode="Enforcing",
+                has_restorecon=True,
+            )
+            xml_existed_during_disable: list[tuple[bool, bool]] = []
+
+            def _on_disable_fwd(args: tuple[str, ...], **_kw: object) -> CommandResult:
+                xml_existed_during_disable.append(
+                    (
+                        (fwd_dir1 / "zones" / "wg-setup-wg0.xml").exists(),
+                        (fwd_dir1 / "policies" / "wg-fwd-wg0.xml").exists(),
+                    )
+                )
+                return CommandResult(args, 0, "", "")
+
+            runner1.set_response(["systemctl", "disable", "--now", "firewalld"], _on_disable_fwd)
+            runner1.set_response(
+                ["systemctl", "enable", "--now", "firewalld"],
+                CommandResult(("systemctl", "enable", "--now", "firewalld"), 1, "", "firewalld enable failed"),
+            )
+            sys1 = make_system_adapter(root1, runner1, is_root=True, os_id="rocky", os_version="9.4")
+            stderr1 = io.StringIO()
+            ctx1 = ExecutionContext.create(
+                system=sys1, stdout=io.StringIO(), stderr=stderr1, non_interactive=True, env={}
+            )
+            with self.assertRaises(WgRollbackSucceededError) as rb1:
+                run_init(ctx1, InitOptions(endpoint="203.0.113.10", enable_firewall=True))
+            self.assertEqual(rb1.exception.exit_code, ExitCode.ROLLBACK_OK)
+            self.assertEqual(
+                [cp.name for cp in rb1.exception.checkpoints],
+                ["firewall", "sysctl", "restore_files"],
+            )
+            self.assertTrue(all(cp.status == UndoStatus.ROLLED_BACK for cp in rb1.exception.checkpoints))
+            self.assertEqual(xml_existed_during_disable, [(True, True)])
+            self.assertFalse((fwd_dir1 / "zones" / "wg-setup-wg0.xml").exists())
+            self.assertFalse((fwd_dir1 / "policies" / "wg-fwd-wg0.xml").exists())
+            self.assertEqual(
+                public_xml1.read_text(encoding="utf-8"),
+                "<zone><short>Public</short></zone>\n",
+            )
+            calls1 = [c.args for c in runner1.calls]
+            idx_disable_fwd1 = calls1.index(("systemctl", "disable", "--now", "firewalld"))
+            idx_restorecon_pub1 = calls1.index(("restorecon", str(public_xml1)))
+            idx_sysctl_sys1 = calls1.index(("sysctl", "--system"))
+            self.assertLess(idx_disable_fwd1, idx_restorecon_pub1)
+            self.assertLess(idx_restorecon_pub1, idx_sysctl_sys1)
+            self.assertFalse(sys1.paths.sysctl_conf_path.exists())
+            self.assertFalse(ctx1.config_dir.exists())
+
+            # (2a) Active FIREWALLD init --force (was_up=True, was_enabled=True) failing at verify -> Exit 5.
+            root2a = root / "rocky-fwd-active-ok"
+            fwd_dir2a = SystemPaths.under_root(root2a).firewalld_dir
+            ensure_secure_dir(fwd_dir2a, mode=0o750)
+            ensure_secure_dir(fwd_dir2a / "zones", mode=0o750)
+            public_xml2a = fwd_dir2a / "zones" / "public.xml"
+            public_xml2a.write_text("<zone><short>Public</short></zone>\n", encoding="utf-8")
+            os.chmod(public_xml2a, 0o644)
+
+            runner2a = make_standard_runner(
+                has_firewalld=True,
+                firewalld_active=True,
+                firewalld_dir=fwd_dir2a,
+                has_nft=True,
+                iface_up=True,
+                svc_enabled=True,
+            )
+            runner2a.queue_responses(
+                ["wg", "show", "wg0"],
+                [
+                    CommandResult(("wg", "show", "wg0"), 0, "interface: wg0\n", ""),
+                    CommandResult(("wg", "show", "wg0"), 1, "", "verify down"),
+                ],
+            )
+            sys2a = make_system_adapter(root2a, runner2a, is_root=True, os_id="rocky", os_version="9.4")
+            stderr2a = io.StringIO()
+            ctx2a = ExecutionContext.create(
+                system=sys2a, stdout=io.StringIO(), stderr=stderr2a, non_interactive=True, env={}
+            )
+            write_sample_server(ctx2a, with_peer=True, peer_name="alice")
+            old_wg_conf2a = read_secure_file(ctx2a.config_path)
+            old_alice_conf2a = read_secure_file(ctx2a.client_config_path("alice"))
+
+            with self.assertRaises(WgRollbackSucceededError) as rb2a:
+                run_init(ctx2a, InitOptions(endpoint="203.0.113.10", force=True, subnet="10.12.0.0/24"))
+            self.assertEqual(rb2a.exception.exit_code, ExitCode.ROLLBACK_OK)
+            self.assertEqual(
+                [cp.name for cp in rb2a.exception.checkpoints],
+                [
+                    "service_start",
+                    "firewall",
+                    "sysctl",
+                    "restore_files",
+                    "restore_service_state",
+                    "archive_config",
+                ],
+            )
+            self.assertEqual(
+                [cp.status for cp in rb2a.exception.checkpoints],
+                [
+                    UndoStatus.ROLLED_BACK,
+                    UndoStatus.ROLLED_BACK,
+                    UndoStatus.ROLLED_BACK,
+                    UndoStatus.ROLLED_BACK,
+                    UndoStatus.ROLLED_BACK,
+                    UndoStatus.NOT_TOUCHED,
+                ],
+            )
+            self.assertIn("[NOT TOUCHED] Archived existing configuration retained at", stderr2a.getvalue())
+            archives2a = list(ctx2a.backups_dir.iterdir())
+            self.assertEqual(len(archives2a), 1)
+            self.assertTrue((archives2a[0] / "wg0.conf").exists())
+            self.assertTrue((archives2a[0] / "clients" / "alice.conf").exists())
+            self.assertEqual(read_secure_file(ctx2a.config_path), old_wg_conf2a)
+            self.assertEqual(read_secure_file(ctx2a.client_config_path("alice")), old_alice_conf2a)
+            self.assertFalse((fwd_dir2a / "zones" / "wg-setup-wg0.xml").exists())
+            self.assertFalse((fwd_dir2a / "policies" / "wg-fwd-wg0.xml").exists())
+            calls2a = [c.args for c in runner2a.calls]
+            self.assertEqual(calls2a.count(("firewall-cmd", "--reload")), 2)
+            self.assertEqual(calls2a.count(("systemctl", "enable", "--now", "wg-quick@wg0")), 2)
+            self.assertEqual(calls2a.count(("systemctl", "disable", "--now", "wg-quick@wg0")), 2)
+
+            # (2b) Active FIREWALLD init --force where rollback firewall-cmd --reload fails -> Exit 6.
+            root2b = root / "rocky-fwd-active-fail"
+            fwd_dir2b = SystemPaths.under_root(root2b).firewalld_dir
+            ensure_secure_dir(fwd_dir2b, mode=0o750)
+            ensure_secure_dir(fwd_dir2b / "zones", mode=0o750)
+            public_xml2b = fwd_dir2b / "zones" / "public.xml"
+            public_xml2b.write_text("<zone><short>Public</short></zone>\n", encoding="utf-8")
+            os.chmod(public_xml2b, 0o644)
+
+            runner2b = make_standard_runner(
+                has_firewalld=True,
+                firewalld_active=True,
+                firewalld_dir=fwd_dir2b,
+                has_nft=True,
+                iface_up=True,
+                svc_enabled=True,
+            )
+            runner2b.queue_responses(
+                ["wg", "show", "wg0"],
+                [
+                    CommandResult(("wg", "show", "wg0"), 0, "interface: wg0\n", ""),
+                    CommandResult(("wg", "show", "wg0"), 1, "", "verify down"),
+                ],
+            )
+            runner2b.queue_responses(
+                ["firewall-cmd", "--reload"],
+                [
+                    CommandResult(("firewall-cmd", "--reload"), 0, "success\n", ""),
+                    CommandResult(("firewall-cmd", "--reload"), 1, "", "reload failed"),
+                ],
+            )
+            sys2b = make_system_adapter(root2b, runner2b, is_root=True, os_id="rocky", os_version="9.4")
+            stderr2b = io.StringIO()
+            ctx2b = ExecutionContext.create(
+                system=sys2b, stdout=io.StringIO(), stderr=stderr2b, non_interactive=True, env={}
+            )
+            write_sample_server(ctx2b, with_peer=True, peer_name="alice")
+            old_wg_conf2b = read_secure_file(ctx2b.config_path)
+            old_alice_conf2b = read_secure_file(ctx2b.client_config_path("alice"))
+
+            with self.assertRaises(WgRollbackFailedError) as rb2b:
+                run_init(ctx2b, InitOptions(endpoint="203.0.113.10", force=True, subnet="10.12.0.0/24"))
+            self.assertEqual(rb2b.exception.exit_code, ExitCode.ROLLBACK_FAILED)
+            self.assertIsNotNone(rb2b.exception.snapshot_dir)
+            self.assertIsNotNone(rb2b.exception.archive_dir)
+            assert rb2b.exception.snapshot_dir is not None
+            assert rb2b.exception.archive_dir is not None
+            self.assertTrue(rb2b.exception.snapshot_dir.exists())
+            self.assertTrue(rb2b.exception.archive_dir.exists())
+            self.assertEqual(
+                [cp.name for cp in rb2b.exception.checkpoints],
+                [
+                    "service_start",
+                    "firewall",
+                    "sysctl",
+                    "restore_files",
+                    "restore_service_state",
+                    "archive_config",
+                ],
+            )
+            self.assertEqual(
+                [cp.status for cp in rb2b.exception.checkpoints],
+                [
+                    UndoStatus.ROLLED_BACK,
+                    UndoStatus.ROLLBACK_FAILED,
+                    UndoStatus.ROLLED_BACK,
+                    UndoStatus.ROLLED_BACK,
+                    UndoStatus.ROLLED_BACK,
+                    UndoStatus.NOT_TOUCHED,
+                ],
+            )
+            self.assertIn("[ROLLBACK FAILED]", stderr2b.getvalue())
+            self.assertEqual(read_secure_file(ctx2b.config_path), old_wg_conf2b)
+            self.assertEqual(read_secure_file(ctx2b.client_config_path("alice")), old_alice_conf2b)
+            self.assertFalse(sys2b.paths.sysctl_conf_path.exists())
+            self.assertEqual(
+                [c.args for c in runner2b.calls].count(("systemctl", "enable", "--now", "wg-quick@wg0")),
+                2,
+            )
+
+            # (3) RHEL 9 NONE -> NFTABLES failing at verify -> Exit 5, sysconfig nftables unlinked.
+            root3 = root / "rhel-nftables-rb"
+            runner3 = make_standard_runner(
+                has_firewalld=False,
+                has_nft=True,
+                nft_active=False,
+                has_iptables=False,
+                has_ip6tables=False,
+                iface_up=False,
+            )
+            sys3 = make_system_adapter(root3, runner3, is_root=True, os_id="rhel", os_version="9.4")
+            runner3.set_response(
+                ["wg", "show", "wg0"],
+                CommandResult(("wg", "show", "wg0"), 1, "", "verify down"),
+            )
+            nft_conf_existed_before_disable: list[bool] = []
+
+            def _on_disable_nft(args: tuple[str, ...], **_kw: object) -> CommandResult:
+                nft_conf_existed_before_disable.append(sys3.paths.nftables_sysconfig_conf.exists())
+                return CommandResult(args, 0, "", "")
+
+            runner3.set_response(["systemctl", "disable", "--now", "nftables"], _on_disable_nft)
+            stderr3 = io.StringIO()
+            ctx3 = ExecutionContext.create(
+                system=sys3, stdout=io.StringIO(), stderr=stderr3, non_interactive=True, env={}
+            )
+            with self.assertRaises(WgRollbackSucceededError) as rb3:
+                run_init(ctx3, InitOptions(endpoint="203.0.113.10", enable_firewall=True))
+            self.assertEqual(rb3.exception.exit_code, ExitCode.ROLLBACK_OK)
+            self.assertEqual(
+                [cp.name for cp in rb3.exception.checkpoints],
+                ["service_start", "firewall", "sysctl", "restore_files"],
+            )
+            self.assertTrue(all(cp.status == UndoStatus.ROLLED_BACK for cp in rb3.exception.checkpoints))
+            self.assertEqual(nft_conf_existed_before_disable, [True])
+            self.assertFalse(sys3.paths.nftables_sysconfig_conf.exists())
+            self.assertFalse(sys3.paths.nftables_conf.exists())
+            self.assertFalse(sys3.paths.sysctl_conf_path.exists())
+            self.assertFalse(ctx3.config_dir.exists())
+            calls3 = [c.args for c in runner3.calls]
+            idx_wg_disable3 = calls3.index(("systemctl", "disable", "--now", "wg-quick@wg0"))
+            idx_nft_disable3 = calls3.index(("systemctl", "disable", "--now", "nftables"))
+            idx_nft_restore3 = calls3.index(("nft", "-f", "-"))
+            idx_sysctl_sys3 = calls3.index(("sysctl", "--system"))
+            self.assertLess(idx_wg_disable3, idx_nft_disable3)
+            self.assertLess(idx_nft_disable3, idx_nft_restore3)
+            self.assertLess(idx_nft_restore3, idx_sysctl_sys3)
+
+    def test_m17_dnf_execution_rollback_not_touched_and_rhel_peer_qr(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+
+            # (1) Rocky 9 execute_init with auto_install_deps=True and sysctl failure.
+            runner1 = make_standard_runner(
+                wg_installed=False,
+                has_firewalld=True,
+                firewalld_active=True,
+            )
+            sys1 = make_system_adapter(
+                root / "init-dnf", runner1, is_root=True, os_id="rocky", os_version="9.4"
+            )
+            runner1.set_response(
+                ["sysctl", "-p", str(sys1.paths.sysctl_conf_path)],
+                CommandResult(("sysctl",), 1, "", "sysctl fail"),
+            )
+            stdout1, stderr1 = io.StringIO(), io.StringIO()
+            ctx1 = ExecutionContext.create(
+                system=sys1, stdout=stdout1, stderr=stderr1, non_interactive=True, env={}
+            )
+            opts1 = InitOptions(endpoint="203.0.113.10", auto_install_deps=True)
+            pre1 = preflight_init(ctx1, opts1)
+            self.assertEqual(pre1.missing_packages, ["wireguard-tools"])
+            self.assertFalse(any(c.args[0] == "dnf" for c in runner1.calls))
+            plan1 = build_init_plan(ctx1, opts1, pre1)
+            step1 = next(s for s in plan1.execution_plan.steps if s.step_id == "install_deps")
+            self.assertEqual(step1.commands, ["dnf install -y -q wireguard-tools"])
+
+            with self.assertRaises(WgRollbackSucceededError) as rb1:
+                execute_init(ctx1, opts1, pre1, plan1)
+            self.assertEqual(rb1.exception.exit_code, ExitCode.ROLLBACK_OK)
+
+            dnf_calls1 = [c for c in runner1.calls if c.args and c.args[0] == "dnf"]
+            self.assertEqual(len(dnf_calls1), 1)
+            self.assertEqual(dnf_calls1[0].args, ("dnf", "install", "-y", "-q", "wireguard-tools"))
+            self.assertEqual(dnf_calls1[0].env, {"LC_ALL": "C"})
+            self.assertIsNone(dnf_calls1[0].input_text)
+            self.assertIs(dnf_calls1[0].stream_to_stderr, stderr1)
+            self.assertEqual(stdout1.getvalue(), "")
+            self.assertEqual(runner1.which("wg"), "/usr/bin/wg")
+            self.assertEqual(runner1.which("wg-quick"), "/usr/bin/wg-quick")
+            self.assertIn("Installed: wireguard-tools", stderr1.getvalue())
+            self.assertIn(
+                "[NOT TOUCHED] Installed packages retained: wireguard-tools",
+                stderr1.getvalue(),
+            )
+            self.assertEqual(
+                [(cp.name, cp.status) for cp in rb1.exception.checkpoints],
+                [
+                    ("restore_files", UndoStatus.ROLLED_BACK),
+                    ("install_deps", UndoStatus.NOT_TOUCHED),
+                ],
+            )
+
+            # (2) Rocky 9 execute_peer_add with qr=True, auto_install_deps=True where qrencode fails.
+            runner2 = make_standard_runner(
+                wg_installed=False,
+                qrencode_installed=False,
+                iface_up=True,
+            )
+            runner2.set_response(
+                ["qrencode", "-t", "ASCII"],
+                CommandResult(("qrencode", "-t", "ASCII"), 1, "", "qrencode fail"),
+            )
+            sys2 = make_system_adapter(
+                root / "pa-dnf", runner2, is_root=True, os_id="rocky", os_version="9.4"
+            )
+            stdout2, stderr2 = EncodedStringIO("ascii"), io.StringIO()
+            ctx2 = ExecutionContext.create(
+                system=sys2, stdout=stdout2, stderr=stderr2, non_interactive=True, env={}
+            )
+            write_sample_server(ctx2, with_peer=False)
+            pa_opts = PeerAddOptions(
+                name="alice",
+                qr=True,
+                qr_format=QrFormat.ASCII,
+                auto_install_deps=True,
+            )
+            pre2 = preflight_peer_add(ctx2, pa_opts)
+            self.assertEqual(pre2.env.missing_packages, ["wireguard-tools", "qrencode"])
+            plan2 = build_peer_add_plan(ctx2, pa_opts, pre2)
+
+            with self.assertRaises(WgRollbackSucceededError) as rb2:
+                execute_peer_add(ctx2, pa_opts, pre2, plan2)
+            self.assertEqual(rb2.exception.exit_code, ExitCode.ROLLBACK_OK)
+
+            dnf_calls2 = [c for c in runner2.calls if c.args and c.args[0] == "dnf"]
+            self.assertEqual(len(dnf_calls2), 1)
+            self.assertEqual(
+                dnf_calls2[0].args,
+                ("dnf", "install", "-y", "-q", "wireguard-tools", "qrencode"),
+            )
+            self.assertEqual(dnf_calls2[0].env, {"LC_ALL": "C"})
+            self.assertIsNone(dnf_calls2[0].input_text)
+            self.assertIs(dnf_calls2[0].stream_to_stderr, stderr2)
+            self.assertEqual(stdout2.getvalue(), "")
+            self.assertIn("Installed: wireguard-tools qrencode", stderr2.getvalue())
+            self.assertIn(
+                "[NOT TOUCHED] Installed packages retained: wireguard-tools, qrencode",
+                stderr2.getvalue(),
+            )
+            self.assertEqual(
+                [(cp.name, cp.status) for cp in rb2.exception.checkpoints],
+                [
+                    ("restore_peer_add", UndoStatus.ROLLED_BACK),
+                    ("install_deps", UndoStatus.NOT_TOUCHED),
+                ],
+            )
+            self.assertEqual(load_server_config_file(ctx2.config_path).peers, [])
+            self.assertFalse(ctx2.client_config_path("alice").exists())
+
+            # (3) Rocky 9 run_peer_qr mode guards and system auto-install behavior.
+            runner_qr_dry = make_standard_runner(qrencode_installed=False)
+            sys_qr = make_system_adapter(
+                root / "qr-rocky", runner_qr_dry, is_root=True, os_id="rocky", os_version="9.4"
+            )
+            ctx_qr_seed = ExecutionContext.create(
+                system=sys_qr, stdout=io.StringIO(), stderr=io.StringIO(), env={}
+            )
+            write_sample_server(ctx_qr_seed, with_peer=True, peer_name="alice")
+
+            # (3a) --dry-run: Exit 0, zero dnf calls.
+            dry_qr_out, dry_qr_err = EncodedStringIO("ascii"), io.StringIO()
+            ctx_qr_dry = ExecutionContext.create(
+                dry_run=True,
+                system=sys_qr,
+                stdout=dry_qr_out,
+                stderr=dry_qr_err,
+                env={},
+            )
+            qr_dry_res = run_peer_qr(ctx_qr_dry, PeerQrOptions(name="alice", auto_install_deps=True))
+            self.assertTrue(qr_dry_res.dry_run)
+            self.assertFalse(any(c.args[0] == "dnf" for c in runner_qr_dry.calls))
+            self.assertIn("[DRY-RUN: requires qrencode]", dry_qr_out.getvalue())
+            _assert_no_secrets(self, dry_qr_out.getvalue(), PEER1_PRIV, PEER1_PSK)
+
+            # (3b) --output-only: Exit 3, zero dnf calls.
+            ctx_qr_oo = ExecutionContext.create(
+                output_only=True,
+                system=sys_qr,
+                stdout=EncodedStringIO("ascii"),
+                stderr=io.StringIO(),
+                env={},
+            )
+            with self.assertRaises(WgEnvironmentError) as qr_oo_err:
+                run_peer_qr(ctx_qr_oo, PeerQrOptions(name="alice", auto_install_deps=True))
+            self.assertEqual(qr_oo_err.exception.exit_code, ExitCode.ENV_ERROR)
+            self.assertFalse(any(c.args[0] == "dnf" for c in runner_qr_dry.calls))
+
+            # (3c) Non-system --config-dir: Exit 3, zero dnf calls.
+            custom_qr_dir = root / "qr-nonsys-cfg"
+            ctx_qr_ns_seed = ExecutionContext.create(
+                config_dir=custom_qr_dir,
+                system=sys_qr,
+                stdout=io.StringIO(),
+                stderr=io.StringIO(),
+                env={},
+            )
+            write_sample_server(ctx_qr_ns_seed, with_peer=True, peer_name="alice")
+            ctx_qr_ns = ExecutionContext.create(
+                config_dir=custom_qr_dir,
+                system=sys_qr,
+                stdout=EncodedStringIO("ascii"),
+                stderr=io.StringIO(),
+                env={},
+            )
+            with self.assertRaises(WgEnvironmentError) as qr_ns_err:
+                run_peer_qr(ctx_qr_ns, PeerQrOptions(name="alice", auto_install_deps=True))
+            self.assertEqual(qr_ns_err.exception.exit_code, ExitCode.ENV_ERROR)
+            self.assertFalse(any(c.args[0] == "dnf" for c in runner_qr_dry.calls))
+
+            # (3d) System mode with auto_install_deps=True: dnf output on stderr, QR only on stdout.
+            runner_qr_sys = make_standard_runner(qrencode_installed=False)
+            sys_qr_sys = make_system_adapter(
+                root / "qr-rocky-sys", runner_qr_sys, is_root=True, os_id="rocky", os_version="9.4"
+            )
+            qr_sys_out, qr_sys_err = EncodedStringIO("ascii"), io.StringIO()
+            ctx_qr_sys = ExecutionContext.create(
+                system=sys_qr_sys,
+                stdout=qr_sys_out,
+                stderr=qr_sys_err,
+                env={},
+            )
+            write_sample_server(ctx_qr_sys, with_peer=True, peer_name="alice")
+            qr_sys_res = run_peer_qr(
+                ctx_qr_sys,
+                PeerQrOptions(name="alice", auto_install_deps=True),
+            )
+            self.assertFalse(qr_sys_res.dry_run)
+            self.assertEqual(qr_sys_out.getvalue(), "### QR-ASCII ###\n")
+            self.assertEqual(qr_sys_res.qr_output, "### QR-ASCII ###\n")
+            self.assertIn("Installed: qrencode", qr_sys_err.getvalue())
+            self.assertIn(
+                "[WARN] QR encodes client PrivateKey; clear terminal after scanning.",
+                qr_sys_err.getvalue(),
+            )
+            qr_dnf_calls = [c for c in runner_qr_sys.calls if c.args and c.args[0] == "dnf"]
+            self.assertEqual(len(qr_dnf_calls), 1)
+            self.assertEqual(qr_dnf_calls[0].args, ("dnf", "install", "-y", "-q", "qrencode"))
+            self.assertEqual(qr_dnf_calls[0].env, {"LC_ALL": "C"})
+            self.assertIsNone(qr_dnf_calls[0].input_text)
+            self.assertIs(qr_dnf_calls[0].stream_to_stderr, qr_sys_err)
+
+            # (4) Rocky 9 vs Fedora 41 dnf install failure -> Exit 3, EPEL/CRB guidance contrast.
+            runner_r_fail = make_standard_runner(wg_installed=False)
+            runner_r_fail.set_response(
+                ["dnf", "install", "-y", "-q", "wireguard-tools"],
+                CommandResult(
+                    ("dnf", "install", "-y", "-q", "wireguard-tools"),
+                    1,
+                    "",
+                    "No match for argument: wireguard-tools\n",
+                ),
+            )
+            sys_r_fail = make_system_adapter(
+                root / "rocky-dnf-fail", runner_r_fail, is_root=True, os_id="rocky", os_version="9.4"
+            )
+            err_r_fail = io.StringIO()
+            ctx_r_fail = ExecutionContext.create(
+                system=sys_r_fail, stdout=io.StringIO(), stderr=err_r_fail, non_interactive=True, env={}
+            )
+            with self.assertRaises(WgEnvironmentError) as exc_r_fail:
+                run_init(ctx_r_fail, InitOptions(endpoint="203.0.113.10", auto_install_deps=True))
+            self.assertEqual(exc_r_fail.exception.exit_code, ExitCode.ENV_ERROR)
+            self.assertIn("EPEL", str(exc_r_fail.exception))
+            self.assertIn("CRB", str(exc_r_fail.exception))
+            self.assertIn("CRB and EPEL", err_r_fail.getvalue())
+            self.assertIn(
+                "dnf config-manager --set-enabled crb && dnf install -y epel-release",
+                err_r_fail.getvalue(),
+            )
+
+            runner_f_fail = make_standard_runner(wg_installed=False)
+            runner_f_fail.set_response(
+                ["dnf", "install", "-y", "-q", "wireguard-tools"],
+                CommandResult(
+                    ("dnf", "install", "-y", "-q", "wireguard-tools"),
+                    1,
+                    "",
+                    "Metadata download failed\n",
+                ),
+            )
+            sys_f_fail = make_system_adapter(
+                root / "fedora-dnf-fail", runner_f_fail, is_root=True, os_id="fedora", os_version="41"
+            )
+            err_f_fail = io.StringIO()
+            ctx_f_fail = ExecutionContext.create(
+                system=sys_f_fail, stdout=io.StringIO(), stderr=err_f_fail, non_interactive=True, env={}
+            )
+            with self.assertRaises(WgEnvironmentError) as exc_f_fail:
+                run_init(ctx_f_fail, InitOptions(endpoint="203.0.113.10", auto_install_deps=True))
+            self.assertEqual(exc_f_fail.exception.exit_code, ExitCode.ENV_ERROR)
+            self.assertNotIn("EPEL", str(exc_f_fail.exception))
+            self.assertNotIn("CRB", str(exc_f_fail.exception))
+            self.assertNotIn("EPEL", err_f_fail.getvalue())
+            self.assertNotIn("CRB", err_f_fail.getvalue())
+
+
+class TestM18AuditRemediation(unittest.TestCase):
+    def test_m18_p06_01_dry_run_nat_fallback_and_requirements(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+
+            # (a) Rocky 9 dry-run with active firewalld, nft absent, iptables/ip6tables present:
+            # fallback to iptables NAT succeeds with non-fatal warning and WITHOUT NAT dry-run requirement.
+            runner_fb = make_standard_runner(
+                has_firewalld=True,
+                firewalld_active=True,
+                has_nft=False,
+                has_iptables=True,
+                has_ip6tables=True,
+            )
+            sys_fb = make_system_adapter(
+                root / "fb", runner_fb, is_root=True, os_id="rocky", os_version="9.4"
+            )
+            ctx_fb = ExecutionContext.create(
+                dry_run=True,
+                system=sys_fb,
+                stdout=io.StringIO(),
+                stderr=io.StringIO(),
+                non_interactive=True,
+                env={},
+            )
+            opts_fb = InitOptions(endpoint="203.0.113.10", enable_ipv6=True)
+            pre_fb = preflight_init(ctx_fb, opts_fb)
+            plan_fb = build_init_plan(ctx_fb, opts_fb, pre_fb)
+            self.assertEqual(plan_fb.nat_tool, "iptables")
+            assert plan_fb.firewall_plan is not None
+            self.assertEqual(plan_fb.firewall_plan.target_backend, FirewallBackend.FIREWALLD)
+            self.assertIn(
+                "Target firewall is firewalld, but 'nft' was not found; "
+                "falling back to 'iptables' NAT rules.",
+                plan_fb.execution_plan.warnings,
+            )
+            self.assertNotIn(
+                "NAT tool (iptables/ip6tables or nft)",
+                plan_fb.execution_plan.dry_run_requirements,
+            )
+
+            # (b) When BOTH nft and iptables/ip6tables are absent under dry-run:
+            # NAT requirement IS present and nat_tool falls back gracefully for preview.
+            runner_none = make_standard_runner(
+                has_firewalld=True,
+                firewalld_active=True,
+                has_nft=False,
+                has_iptables=False,
+                has_ip6tables=False,
+            )
+            sys_none = make_system_adapter(
+                root / "none", runner_none, is_root=True, os_id="rocky", os_version="9.4"
+            )
+            ctx_none = ExecutionContext.create(
+                dry_run=True,
+                system=sys_none,
+                stdout=io.StringIO(),
+                stderr=io.StringIO(),
+                non_interactive=True,
+                env={},
+            )
+            opts_none = InitOptions(endpoint="203.0.113.10")
+            pre_none = preflight_init(ctx_none, opts_none)
+            plan_none = build_init_plan(ctx_none, opts_none, pre_none)
+            self.assertEqual(plan_none.nat_tool, "iptables")
+            self.assertIn(
+                "NAT tool (iptables/ip6tables or nft)",
+                plan_none.execution_plan.dry_run_requirements,
+            )
+            self.assertIn(
+                "No supported NAT tool ('iptables' or 'nft') was found on PATH.",
+                plan_none.execution_plan.warnings,
+            )
+
+    def test_m18_conftest_strict_mock_fidelity(self) -> None:
+        # 1. firewall-offline-cmd --permanent ... is rejected (rc=2).
+        runner_off = make_standard_runner(has_firewalld=True, firewalld_active=False)
+        res_off_perm = runner_off.run(
+            ["firewall-offline-cmd", "--permanent", "--get-zones"],
+            check=False,
+        )
+        self.assertEqual(res_off_perm.returncode, 2)
+
+        # 2. firewall-cmd --new-zone=... without --permanent is rejected (rc=2).
+        runner_act = make_standard_runner(has_firewalld=True, firewalld_active=True)
+        res_no_perm = runner_act.run(
+            ["firewall-cmd", "--new-zone=wg-setup-wg0"],
+            check=False,
+        )
+        self.assertEqual(res_no_perm.returncode, 2)
+
+        # 3. ANY/HOST exclusivity on policy ingress/egress zones rejects conflicting additions (rc=124).
+        self.assertEqual(
+            runner_act.run(["firewall-cmd", "--permanent", "--new-policy=pol-any"], check=False).returncode,
+            0,
+        )
+        self.assertEqual(
+            runner_act.run(
+                ["firewall-cmd", "--permanent", "--policy=pol-any", "--add-ingress-zone=ANY"],
+                check=False,
+            ).returncode,
+            0,
+        )
+        res_any_then_named = runner_act.run(
+            ["firewall-cmd", "--permanent", "--policy=pol-any", "--add-ingress-zone=public"],
+            check=False,
+        )
+        self.assertEqual(res_any_then_named.returncode, 124)
+        self.assertIn("ZONE_CONFLICT", res_any_then_named.stderr)
+
+        self.assertEqual(
+            runner_act.run(["firewall-cmd", "--permanent", "--new-policy=pol-named"], check=False).returncode,
+            0,
+        )
+        self.assertEqual(
+            runner_act.run(
+                ["firewall-cmd", "--permanent", "--policy=pol-named", "--add-ingress-zone=public"],
+                check=False,
+            ).returncode,
+            0,
+        )
+        res_named_then_any = runner_act.run(
+            ["firewall-cmd", "--permanent", "--policy=pol-named", "--add-ingress-zone=ANY"],
+            check=False,
+        )
+        self.assertEqual(res_named_then_any.returncode, 124)
+        self.assertIn("ZONE_CONFLICT", res_named_then_any.stderr)
+        res_named_then_host = runner_act.run(
+            ["firewall-cmd", "--permanent", "--policy=pol-named", "--add-ingress-zone=HOST"],
+            check=False,
+        )
+        self.assertEqual(res_named_then_host.returncode, 124)
+        self.assertIn("ZONE_CONFLICT", res_named_then_host.stderr)
+
+        # 4. --new-policy defaults target to CONTINUE and --info-policy emits target/ingress-zones/egress-zones.
+        self.assertEqual(
+            runner_act.run(["firewall-cmd", "--permanent", "--new-policy=pol-info"], check=False).returncode,
+            0,
+        )
+        info_res = runner_act.run(
+            ["firewall-cmd", "--permanent", "--info-policy=pol-info"],
+            check=False,
+        )
+        self.assertEqual(info_res.returncode, 0)
+        self.assertIn("  target: CONTINUE", info_res.stdout)
+        self.assertIn("  ingress-zones:", info_res.stdout)
+        self.assertIn("  egress-zones:", info_res.stdout)
+
+        # 5. which_map[bin] = None causes MockRunner.run to raise WgEnvironmentError even with an outcome.
+        custom_runner = ConftestMockRunner(
+            responses={("customtool", "--check"): CommandResult(("customtool", "--check"), 0, "ok\n", "")},
+            which_map={"customtool": None},
+        )
+        with self.assertRaises(WgEnvironmentError):
+            custom_runner.run(["customtool", "--check"], check=False)
+
+        no_nft_runner = make_standard_runner(has_nft=False)
+        with self.assertRaises(WgEnvironmentError):
+            no_nft_runner.run(["nft", "list", "ruleset"], check=False)
+
+        # 6. dnf config-manager and dnf install without -y/--assumeyes fail/raise in handle_dnf.
+        dnf_runner = make_standard_runner(wg_installed=False)
+        res_cfg_mgr = dnf_runner.run(
+            ["dnf", "config-manager", "--set-enabled", "crb"],
+            env={"LC_ALL": "C"},
+            check=False,
+        )
+        self.assertEqual(res_cfg_mgr.returncode, 1)
+        self.assertIn("No such command: config-manager", res_cfg_mgr.stderr)
+        with self.assertRaises(ExecutionError):
+            dnf_runner.run(
+                ["dnf", "config-manager", "--set-enabled", "crb"],
+                env={"LC_ALL": "C"},
+                check=True,
+            )
+
+        res_no_yes = dnf_runner.run(
+            ["dnf", "install", "wireguard-tools"],
+            env={"LC_ALL": "C"},
+            check=False,
+        )
+        self.assertEqual(res_no_yes.returncode, 1)
+        self.assertIn("Operation aborted.", res_no_yes.stderr)
+        self.assertIsNone(dnf_runner.which("wg"))
+        with self.assertRaises(ExecutionError):
+            dnf_runner.run(
+                ["dnf", "install", "wireguard-tools"],
+                env={"LC_ALL": "C"},
+                check=True,
+            )
 
 
 if __name__ == "__main__":
