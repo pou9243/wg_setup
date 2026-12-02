@@ -71,6 +71,12 @@ _NFT_ALLOWED_FAMILIES = frozenset({"inet", "ip", "ip6"})
 _NFT_ALLOWED_HOOKS = frozenset({"input", "forward"})
 _FIREWALLD_ZONE_NAME_RE = re.compile(r"[a-zA-Z0-9][a-zA-Z0-9_.-]{0,63}", re.ASCII)
 _FIREWALLD_POLICY_TARGET_RE = re.compile(r"^\s*target\s*:\s*(\S+)\s*$", re.IGNORECASE)
+_FIREWALLD_POLICY_INGRESS_RE = re.compile(
+    r"^\s*ingress-zones\s*:\s*(.*)$", re.IGNORECASE
+)
+_FIREWALLD_POLICY_EGRESS_RE = re.compile(
+    r"^\s*egress-zones\s*:\s*(.*)$", re.IGNORECASE
+)
 _FIREWALLD_MAX_NAME_LEN = 17
 _FIREWALLD_DEFAULT_DIR_MODE = 0o750
 _FIREWALLD_DEFAULT_FILE_MODE = 0o644
@@ -151,11 +157,12 @@ def _run_probe(
     args: Sequence[str],
     warnings: list[str],
 ) -> CommandResult | None:
-    """Run a read-only probe with LC_ALL=C and check=False, degrading on WgEnvironmentError."""
+    """Run a read-only probe with LC_ALL=C and check=False, degrading on env/exec errors."""
     try:
         return system.runner.run(args, check=False, env=_LC_ALL_C)
-    except WgEnvironmentError as exc:
-        warnings.append(f"Firewall probe '{' '.join(args)}' unavailable: {exc}")
+    except (WgEnvironmentError, ExecutionError) as exc:
+        safe_exc = _sanitize_ascii_text(str(exc))
+        warnings.append(f"Firewall probe '{' '.join(args)}' unavailable: {safe_exc}")
         return None
 
 
@@ -170,9 +177,12 @@ def _is_nft_service_enabled(
             check=False,
             env=_LC_ALL_C,
         )
-    except WgEnvironmentError as exc:
+    except (WgEnvironmentError, ExecutionError) as exc:
         if warnings is not None:
-            warnings.append(f"Firewall probe 'systemctl is-enabled --quiet nftables' unavailable: {exc}")
+            safe_exc = _sanitize_ascii_text(str(exc))
+            warnings.append(
+                f"Firewall probe 'systemctl is-enabled --quiet nftables' unavailable: {safe_exc}"
+            )
         return False
 
     if res.returncode != 0:
@@ -337,15 +347,54 @@ def _parse_firewalld_name_list(stdout: str) -> set[str]:
     return names
 
 
-def _parse_firewalld_policy_target(stdout: str) -> str | None:
-    """Extract uppercase target value from 'firewall-cmd --info-policy' output."""
+def _parse_firewalld_zone_tokens(raw_value: str) -> list[str]:
+    """Parse space-separated firewalld policy zone tokens, ignoring empty/(none)."""
+    zones: list[str] = []
+    for tok in raw_value.split():
+        if tok.lower() == "(none)":
+            continue
+        valid_zone = _validate_firewalld_zone_name(tok)
+        if valid_zone is not None and valid_zone not in zones:
+            zones.append(valid_zone)
+    return zones
+
+
+def _parse_firewalld_policy_info(
+    stdout: str,
+) -> tuple[str | None, list[str], list[str]]:
+    """Extract target, ingress-zones, and egress-zones from '--info-policy' output."""
+    target: str | None = None
+    ingress_zones: list[str] = []
+    egress_zones: list[str] = []
+
     for line in stdout.splitlines():
         if _has_control_char(line):
             continue
-        match = _FIREWALLD_POLICY_TARGET_RE.match(line)
-        if match is not None:
-            return match.group(1).strip().upper()
-    return None
+        target_match = _FIREWALLD_POLICY_TARGET_RE.match(line)
+        if target_match is not None:
+            tok = target_match.group(1).strip()
+            if tok and tok.lower() != "(none)":
+                target = tok.upper()
+            continue
+        ingress_match = _FIREWALLD_POLICY_INGRESS_RE.match(line)
+        if ingress_match is not None:
+            for zone in _parse_firewalld_zone_tokens(ingress_match.group(1)):
+                if zone not in ingress_zones:
+                    ingress_zones.append(zone)
+            continue
+        egress_match = _FIREWALLD_POLICY_EGRESS_RE.match(line)
+        if egress_match is not None:
+            for zone in _parse_firewalld_zone_tokens(egress_match.group(1)):
+                if zone not in egress_zones:
+                    egress_zones.append(zone)
+
+    return (target, ingress_zones, egress_zones)
+
+
+def _parse_firewalld_policy_target(stdout: str) -> str | None:
+    """Extract uppercase target value from 'firewall-cmd --info-policy' output."""
+    target, _, _ = _parse_firewalld_policy_info(stdout)
+    return target
 
 
 def _query_firewalld_bool(
@@ -674,6 +723,16 @@ def select_nat_tool(
     return ("iptables", [missing_msg])
 
 
+def _derive_nft_nat_table_name(iface: str) -> str:
+    """Derive an nftables-safe, collision-free NAT table name for an interface."""
+    valid_iface = validate_interface_name(iface)
+    if "." not in valid_iface and "+" not in valid_iface:
+        return f"wg_setup_{valid_iface}"
+    digest = hashlib.sha256(valid_iface.encode("ascii")).hexdigest()[:12]
+    stem = valid_iface.replace(".", "-").replace("+", "-")[:12].strip("-") or "wg"
+    return f"wg_setup_nat_{stem}_{digest}"
+
+
 def build_nat_rules(
     nat_tool: str,
     iface: str,
@@ -695,7 +754,7 @@ def build_nat_rules(
     net6 = validate_ipv6_subnet(ipv6_subnet) if ipv6_subnet is not None else None
 
     if nat_tool == "nft":
-        table_name = f"wg_setup_{valid_iface}"
+        table_name = _derive_nft_nat_table_name(valid_iface)
         post_up = [
             f"nft add table inet {table_name}",
             (
@@ -2165,11 +2224,13 @@ class FirewallManager:
             check_managed_dir=True,
         )
 
+        enable_attempted = False
+
         def _rollback() -> None:
             errors: list[str] = []
             # Step 1: When enabling from inactive, disable/stop nftables BEFORE restoring
             # runtime ruleset so ExecStop flush does not wipe restored runtime tables.
-            if plan.enabling_from_inactive:
+            if plan.enabling_from_inactive and enable_attempted:
                 try:
                     system.runner.run(
                         ["systemctl", "disable", "--now", "nftables"],
@@ -2220,6 +2281,7 @@ class FirewallManager:
         )
 
         def _mutate() -> None:
+            nonlocal enable_attempted
             if plan.enabling_from_inactive:
                 conf_text = _render_nftables_filter_conf(
                     sorted_ssh,
@@ -2249,6 +2311,7 @@ class FirewallManager:
                     system_mode=system_mode,
                     stderr=stderr,
                 )
+                enable_attempted = True
                 system.runner.run(
                     ["systemctl", "enable", "--now", "nftables"],
                     check=True,
@@ -2717,7 +2780,7 @@ class FirewallManager:
                             check=True,
                             env=_LC_ALL_C,
                         )
-                    except (WgEnvironmentError, ExecutionError) as exc:
+                    except BaseException as exc:
                         errors.append(str(exc))
 
                 restored_existing_files, restore_errors = _restore_firewalld_state(
@@ -2751,7 +2814,7 @@ class FirewallManager:
                         check=True,
                         env=_LC_ALL_C,
                     )
-                except (WgEnvironmentError, ExecutionError) as exc:
+                except BaseException as exc:
                     errors.append(str(exc))
 
             if errors:
@@ -2865,12 +2928,38 @@ class FirewallManager:
             )
             existing_policies = _parse_firewalld_name_list(policies_res.stdout)
             policy_existed = fwd_policy in existing_policies
+            parsed_target: str | None = None
             if not policy_existed:
                 system.runner.run(
                     [*base_cmd, f"--new-policy={fwd_policy}"],
                     check=True,
                     env=_LC_ALL_C,
                 )
+            else:
+                info_res = system.runner.run(
+                    [*base_cmd, f"--info-policy={fwd_policy}"],
+                    check=False,
+                    env=_LC_ALL_C,
+                )
+                if info_res.returncode == 0:
+                    parsed_target, existing_ingress, existing_egress = (
+                        _parse_firewalld_policy_info(info_res.stdout)
+                    )
+                    for direction, existing_policy_zones, target_zone in (
+                        ("ingress", existing_ingress, iface_zone),
+                        ("egress", existing_egress, egress_zone),
+                    ):
+                        for old_zone in existing_policy_zones:
+                            if old_zone != target_zone:
+                                system.runner.run(
+                                    [
+                                        *base_cmd,
+                                        f"--policy={fwd_policy}",
+                                        f"--remove-{direction}-zone={old_zone}",
+                                    ],
+                                    check=True,
+                                    env=_LC_ALL_C,
+                                )
 
             if not (
                 policy_existed
@@ -2908,18 +2997,7 @@ class FirewallManager:
                     env=_LC_ALL_C,
                 )
 
-            need_set_target = True
-            if policy_existed:
-                info_res = system.runner.run(
-                    [*base_cmd, f"--info-policy={fwd_policy}"],
-                    check=False,
-                    env=_LC_ALL_C,
-                )
-                if info_res.returncode == 0:
-                    parsed_target = _parse_firewalld_policy_target(info_res.stdout)
-                    if parsed_target == "ACCEPT":
-                        need_set_target = False
-            if need_set_target:
+            if parsed_target != "ACCEPT":
                 system.runner.run(
                     [*base_cmd, f"--policy={fwd_policy}", "--set-target=ACCEPT"],
                     check=True,

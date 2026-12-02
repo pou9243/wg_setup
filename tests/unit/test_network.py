@@ -21,6 +21,7 @@ from wg_setup.models import (
     WgEnvironmentError,
 )
 from wg_setup.network import (
+    _resolve_sshd_include_pattern,
     allocate_peer_ips,
     check_subnet_route_conflict,
     detect_default_interface,
@@ -1260,6 +1261,245 @@ class TestMultiSourceSshPortDetection(unittest.TestCase):
             self.assertEqual(res_unix.socket_ports, [])
             self.assertTrue(res_unix.used_default_22)
             self.assertEqual(res_unix.ports, [22])
+
+    def test_sshd_include_redundant_slashes_isolated_under_root(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            paths = SystemPaths.under_root(root)
+            paths.sshd_config.parent.mkdir(parents=True, exist_ok=True)
+            paths.sshd_config_d.mkdir(parents=True, exist_ok=True)
+            custom_dir = paths.sshd_config.parent / "custom"
+            custom_dir.mkdir(parents=True, exist_ok=True)
+            nested_d = paths.sshd_config_d / "nested"
+            nested_d.mkdir(parents=True, exist_ok=True)
+
+            # Direct pattern resolution checks for leading redundant slashes
+            direct_cases = (
+                ("/etc/ssh//", paths.sshd_config.parent),
+                ("/etc/ssh/sshd_config.d//", paths.sshd_config_d),
+                ("/etc/ssh//custom/extra.conf", custom_dir / "extra.conf"),
+                ("/etc/ssh/sshd_config.d//10-extra.conf", paths.sshd_config_d / "10-extra.conf"),
+                ("/etc/ssh///sshd_config.d//nested/*.conf", nested_d / "*.conf"),
+            )
+            for pattern, expected_path in direct_cases:
+                with self.subTest(pattern=pattern):
+                    resolved = _resolve_sshd_include_pattern(pattern, paths)
+                    self.assertEqual(resolved, str(expected_path))
+                    self.assertTrue(Path(resolved).is_relative_to(root))
+
+            (custom_dir / "extra.conf").write_text("Port 2201\n", encoding="utf-8")
+            (paths.sshd_config_d / "10-extra.conf").write_text("Port 2202\n", encoding="utf-8")
+            (nested_d / "20-nested.conf").write_text("Port 2203\n", encoding="utf-8")
+            paths.sshd_config.write_text(
+                "\n".join(
+                    [
+                        "Include /etc/ssh//custom/extra.conf",
+                        "Include /etc/ssh/sshd_config.d//10-extra.conf",
+                        "Include /etc/ssh/sshd_config.d//nested/20-nested.conf",
+                        "Port 2200",
+                    ]
+                )
+                + "\n",
+                encoding="utf-8",
+            )
+
+            res = detect_ssh_ports(MockRunner(default_returncode=1), paths, environ={})
+            self.assertTrue(res.sshd_config_readable)
+            self.assertEqual(res.config_ports, [2200, 2201, 2202, 2203])
+            self.assertEqual(res.ports, [2200, 2201, 2202, 2203])
+
+    def test_masked_sshd_socket_with_leftover_dropin_and_wants_stays_inactive_on_fallback(
+        self,
+    ) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            paths = SystemPaths.under_root(root)
+            paths.sshd_config.parent.mkdir(parents=True, exist_ok=True)
+            paths.sshd_config.write_text("# Port 22\n", encoding="utf-8")
+
+            paths.sshd_socket_units[1].parent.mkdir(parents=True, exist_ok=True)
+            paths.sshd_socket_units[1].write_text("[Socket]\nListenStream=22\n", encoding="utf-8")
+            paths.sshd_socket_d.mkdir(parents=True, exist_ok=True)
+            (paths.sshd_socket_d / "override.conf").write_text(
+                "[Socket]\nListenStream=2244\n",
+                encoding="utf-8",
+            )
+            paths.sockets_target_wants_sshd.parent.mkdir(parents=True, exist_ok=True)
+            os.symlink(paths.sshd_socket_units[1], paths.sockets_target_wants_sshd)
+            paths.sshd_socket_units[0].parent.mkdir(parents=True, exist_ok=True)
+            os.symlink("/dev/null", paths.sshd_socket_units[0])
+
+            res = detect_ssh_ports(MockRunner(default_returncode=1), paths, environ={})
+            self.assertFalse(res.ssh_socket_active)
+            self.assertEqual(res.socket_ports, [])
+            self.assertTrue(res.used_default_22)
+            self.assertEqual(res.ports, [22])
+
+    def test_sshd_socket_units_0_precedence_over_units_1(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            paths = SystemPaths.under_root(root)
+            paths.sshd_config.parent.mkdir(parents=True, exist_ok=True)
+            paths.sshd_config.write_text("# Port 22\n", encoding="utf-8")
+
+            paths.sshd_socket_units[0].parent.mkdir(parents=True, exist_ok=True)
+            paths.sshd_socket_units[0].write_text("[Socket]\nListenStream=2210\n", encoding="utf-8")
+            paths.sshd_socket_units[1].parent.mkdir(parents=True, exist_ok=True)
+            paths.sshd_socket_units[1].write_text("[Socket]\nListenStream=2299\n", encoding="utf-8")
+
+            runner_active = MockRunner(
+                responses={
+                    (
+                        "systemctl",
+                        "show",
+                        "sshd.socket",
+                        "-p",
+                        "ActiveState",
+                        "-p",
+                        "UnitFileState",
+                        "-p",
+                        "Listen",
+                    ): CommandResult((), 0, "ActiveState=active\nUnitFileState=enabled\n", ""),
+                },
+                default_returncode=1,
+            )
+            res = detect_ssh_ports(runner_active, paths, environ={})
+            self.assertTrue(res.ssh_socket_active)
+            self.assertEqual(res.socket_ports, [2210])
+            self.assertEqual(res.ports, [2210])
+            self.assertNotIn(2299, res.ports)
+
+            # Same units[0] > units[1] precedence applies under disk fallback
+            paths.sockets_target_wants_sshd.parent.mkdir(parents=True, exist_ok=True)
+            os.symlink(paths.sshd_socket_units[0], paths.sockets_target_wants_sshd)
+            res_fb = detect_ssh_ports(MockRunner(default_returncode=1), paths, environ={})
+            self.assertTrue(res_fb.ssh_socket_active)
+            self.assertEqual(res_fb.socket_ports, [2210])
+            self.assertEqual(res_fb.ports, [2210])
+
+    def test_socket_multi_dropin_lexicographical_reset_section_scoping_and_addr_formats(
+        self,
+    ) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            paths = SystemPaths.under_root(root)
+            paths.sshd_config.parent.mkdir(parents=True, exist_ok=True)
+            paths.sshd_config.write_text("# Port 22\n", encoding="utf-8")
+
+            paths.sshd_socket_units[1].parent.mkdir(parents=True, exist_ok=True)
+            paths.sshd_socket_units[1].write_text("[Socket]\nListenStream=22\n", encoding="utf-8")
+            paths.sshd_socket_d.mkdir(parents=True, exist_ok=True)
+
+            # Drop-in merge with non-[Socket] sections ignored (including empty reset under [Unit])
+            (paths.sshd_socket_d / "10-a.conf").write_text(
+                "\n".join(
+                    [
+                        "[Unit]",
+                        "ListenStream=2288",
+                        "Description=Ignore ListenStream outside [Socket]",
+                        "[Socket]",
+                        "ListenStream=0.0.0.0:2221",
+                    ]
+                )
+                + "\n",
+                encoding="utf-8",
+            )
+            (paths.sshd_socket_d / "20-b.conf").write_text(
+                "\n".join(
+                    [
+                        "[Unit]",
+                        "ListenStream=",
+                        "[Socket]",
+                        "ListenStream=[::]:2222",
+                        "[Install]",
+                        "ListenStream=2299",
+                    ]
+                )
+                + "\n",
+                encoding="utf-8",
+            )
+
+            runner_active = MockRunner(
+                responses={
+                    (
+                        "systemctl",
+                        "show",
+                        "sshd.socket",
+                        "-p",
+                        "ActiveState",
+                        "-p",
+                        "UnitFileState",
+                        "-p",
+                        "Listen",
+                    ): CommandResult((), 0, "ActiveState=active\nUnitFileState=enabled\n", ""),
+                },
+                default_returncode=1,
+            )
+            res_merged = detect_ssh_ports(runner_active, paths, environ={})
+            self.assertTrue(res_merged.ssh_socket_active)
+            self.assertEqual(res_merged.socket_ports, [22, 2221, 2222])
+            self.assertEqual(res_merged.ports, [22, 2221, 2222])
+
+            # Lexicographically later 20-b.conf resetting ListenStream= clears base + 10-a.conf
+            (paths.sshd_socket_d / "20-b.conf").write_text(
+                "\n".join(
+                    [
+                        "[Socket]",
+                        "ListenStream=",
+                        "ListenStream=0.0.0.0:2231",
+                        "ListenStream=[::]:2232",
+                    ]
+                )
+                + "\n",
+                encoding="utf-8",
+            )
+            res_reset = detect_ssh_ports(MockRunner(default_returncode=1), paths, environ={})
+            self.assertTrue(res_reset.ssh_socket_active)
+            self.assertEqual(res_reset.socket_ports, [2231, 2232])
+            self.assertEqual(res_reset.ports, [2231, 2232])
+            self.assertFalse(res_reset.used_default_22)
+
+    def test_dual_ssh_socket_and_sshd_socket_disk_fallback(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            paths = SystemPaths.under_root(root)
+            paths.sshd_config.parent.mkdir(parents=True, exist_ok=True)
+            paths.sshd_config.write_text("# Port 22\n", encoding="utf-8")
+
+            paths.ssh_socket_units[1].parent.mkdir(parents=True, exist_ok=True)
+            paths.ssh_socket_units[1].write_text("[Socket]\nListenStream=22\n", encoding="utf-8")
+            paths.ssh_socket_d.mkdir(parents=True, exist_ok=True)
+            (paths.ssh_socket_d / "10-port.conf").write_text(
+                "[Socket]\nListenStream=\nListenStream=2201\n",
+                encoding="utf-8",
+            )
+
+            paths.sshd_socket_units[1].parent.mkdir(parents=True, exist_ok=True)
+            paths.sshd_socket_units[1].write_text("[Socket]\nListenStream=22\n", encoding="utf-8")
+            paths.sshd_socket_d.mkdir(parents=True, exist_ok=True)
+            (paths.sshd_socket_d / "10-port.conf").write_text(
+                "[Socket]\nListenStream=\nListenStream=0.0.0.0:2202\n",
+                encoding="utf-8",
+            )
+
+            runner_fail = MockRunner(default_returncode=1)
+            res_both = detect_ssh_ports(runner_fail, paths, environ={})
+            self.assertTrue(res_both.ssh_socket_active)
+            self.assertFalse(res_both.used_default_22)
+            self.assertEqual(res_both.socket_ports, [2201, 2202])
+            self.assertEqual(res_both.ports, [2201, 2202])
+            self.assertTrue(any("ssh.socket" in w for w in res_both.warnings))
+            self.assertTrue(any("sshd.socket" in w for w in res_both.warnings))
+
+            # Masking ssh.socket keeps sshd.socket active in disk fallback without stale ssh.socket ports
+            paths.sockets_target_wants_ssh.parent.mkdir(parents=True, exist_ok=True)
+            os.symlink(paths.ssh_socket_units[1], paths.sockets_target_wants_ssh)
+            paths.ssh_socket_units[0].parent.mkdir(parents=True, exist_ok=True)
+            os.symlink("/dev/null", paths.ssh_socket_units[0])
+            res_one_masked = detect_ssh_ports(runner_fail, paths, environ={})
+            self.assertTrue(res_one_masked.ssh_socket_active)
+            self.assertEqual(res_one_masked.socket_ports, [2202])
+            self.assertEqual(res_one_masked.ports, [2202])
 
 
 if __name__ == "__main__":

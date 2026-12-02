@@ -1113,8 +1113,6 @@ def _validate_extra_config_line(extra: str, *, context: str) -> str:
     if not isinstance(extra, str) or _has_disallowed_line_control(extra) or "\n" in extra or "\r" in extra:
         raise ValidationError(f"Invalid {context} extra line: contains forbidden characters.")
     stripped = extra.strip()
-    if stripped.startswith("[") or (stripped.endswith("]") and "=" not in stripped):
-        raise ValidationError(f"Invalid {context} extra line: section header syntax is not allowed.")
     if stripped.startswith("#"):
         comment_body = stripped[1:].lstrip(" \t")
         for prefix in ("BEGIN_PEER", "END_PEER"):
@@ -1124,7 +1122,12 @@ def _validate_extra_config_line(extra: str, *, context: str) -> str:
                 raise ValidationError(
                     f"Invalid {context} extra line: peer marker comment is not allowed."
                 )
-    elif not stripped.startswith(";") and "=" in stripped:
+        return extra
+    if stripped.startswith(";"):
+        return extra
+    if stripped.startswith("[") or (stripped.endswith("]") and "=" not in stripped):
+        raise ValidationError(f"Invalid {context} extra line: section header syntax is not allowed.")
+    if "=" in stripped:
         key = stripped.split("=", 1)[0].strip().lower()
         if key in ("privatekey", "presharedkey"):
             raise ValidationError(

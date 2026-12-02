@@ -1405,17 +1405,36 @@ def _resolve_init_firewall_and_nat(
         )
         warnings.extend(_sanitize_error_message(w) for w in fw_plan.warnings)
 
-    nat_tool, nat_warnings = select_nat_tool(
-        fw_plan.target_backend,
-        fw_state.has_nft,
-        fw_state.has_iptables,
-        fw_state.has_ip6tables,
-        ipv6_enabled=enable_ipv6,
-        strict=(not ctx.dry_run),
-    )
+    if ctx.dry_run:
+        try:
+            nat_tool, nat_warnings = select_nat_tool(
+                fw_plan.target_backend,
+                fw_state.has_nft,
+                fw_state.has_iptables,
+                fw_state.has_ip6tables,
+                ipv6_enabled=enable_ipv6,
+                strict=True,
+            )
+        except WgEnvironmentError:
+            nat_tool, nat_warnings = select_nat_tool(
+                fw_plan.target_backend,
+                fw_state.has_nft,
+                fw_state.has_iptables,
+                fw_state.has_ip6tables,
+                ipv6_enabled=enable_ipv6,
+                strict=False,
+            )
+            dry_run_reqs.append("NAT tool (iptables/ip6tables or nft)")
+    else:
+        nat_tool, nat_warnings = select_nat_tool(
+            fw_plan.target_backend,
+            fw_state.has_nft,
+            fw_state.has_iptables,
+            fw_state.has_ip6tables,
+            ipv6_enabled=enable_ipv6,
+            strict=True,
+        )
     warnings.extend(_sanitize_error_message(w) for w in nat_warnings)
-    if ctx.dry_run and nat_warnings:
-        dry_run_reqs.append("NAT tool (iptables/ip6tables or nft)")
 
     return fw_plan, nat_tool, warnings, dry_run_reqs
 

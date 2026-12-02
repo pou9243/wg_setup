@@ -652,11 +652,16 @@ def _resolve_sshd_include_pattern(pattern: str, paths: SystemPaths) -> str:
     if pattern == "/etc/ssh":
         return str(paths.sshd_config.parent)
     if pattern.startswith("/etc/ssh/"):
-        rel = pattern[len("/etc/ssh/") :]
+        rel = pattern[len("/etc/ssh/") :].lstrip("/")
+        if not rel:
+            return str(paths.sshd_config.parent)
         if rel == "sshd_config.d":
             return str(paths.sshd_config_d)
         if rel.startswith("sshd_config.d/"):
-            return str(paths.sshd_config_d / rel[len("sshd_config.d/") :])
+            sub_rel = rel[len("sshd_config.d/") :].lstrip("/")
+            if not sub_rel:
+                return str(paths.sshd_config_d)
+            return str(paths.sshd_config_d / sub_rel)
         return str(paths.sshd_config.parent / rel)
     if os.path.isabs(pattern):
         return pattern

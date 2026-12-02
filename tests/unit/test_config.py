@@ -830,6 +830,91 @@ class TestServerConfigRenderingAndRoundtrip(unittest.TestCase):
         self.assertEqual(cfg3.peers[0].preshared_key, UNMANAGED_PSK_1)
         self.assertEqual(cfg3.peers[0].raw_lines, cfg1.peers[0].raw_lines)
 
+    def test_roundtrip_preserves_bracket_comments_while_rejecting_non_comment_sections_and_markers(
+        self,
+    ) -> None:
+        bracket_comments = ["# [disabled]", "; old [Peer]", "# note [tag]"]
+        text = "\n".join(
+            [
+                _full_headers_block(),
+                "",
+                "[Interface]",
+                "Address = 10.8.0.1/24",
+                "ListenPort = 51820",
+                f"PrivateKey = {SERVER_PRIV}",
+                *bracket_comments,
+                "",
+                "# BEGIN_PEER alice",
+                "[Peer]",
+                f"PublicKey = {PEER1_PUB}",
+                "AllowedIPs = 10.8.0.2/32",
+                *bracket_comments,
+                "# END_PEER alice",
+            ]
+        ) + "\n"
+
+        cfg1 = parse_server_config(text)
+        self.assertEqual(cfg1.extra_interface_lines, bracket_comments)
+        self.assertEqual(len(cfg1.peers), 1)
+        self.assertEqual(cfg1.peers[0].extra_lines, bracket_comments)
+
+        rendered = render_server_config(cfg1)
+        cfg2 = parse_server_config(rendered)
+        self.assertEqual(cfg2.extra_interface_lines, bracket_comments)
+        self.assertEqual(cfg2.peers[0].extra_lines, bracket_comments)
+
+        # Also accept indented bracket comments and region tags in ServerConfig rendering
+        extra_comment_cfg = ServerConfig(
+            addresses=["10.8.0.1/24"],
+            listen_port=51820,
+            private_key=SERVER_PRIV,
+            extra_interface_lines=["# region [eu-west]", "  # [disabled]"],
+            metadata=ServerMetadata(endpoint="198.51.100.1"),
+            peers=[
+                PeerConfig(
+                    public_key=PEER1_PUB,
+                    name="alice",
+                    managed=True,
+                    allowed_ips=["10.8.0.2/32"],
+                    extra_lines=["# region [eu-west]", "  ; old [Peer]"],
+                )
+            ],
+        )
+        reparsed_extra = parse_server_config(render_server_config(extra_comment_cfg))
+        self.assertEqual(reparsed_extra.extra_interface_lines, ["# region [eu-west]", "  # [disabled]"])
+        self.assertEqual(reparsed_extra.peers[0].extra_lines, ["# region [eu-west]", "  ; old [Peer]"])
+
+        # Non-comment section headers and peer marker comments remain rejected
+        for forbidden in ("[Peer]", "Interface]", "# BEGIN_PEER x", "# END_PEER x"):
+            with self.subTest(forbidden=forbidden):
+                bad_iface = ServerConfig(
+                    addresses=["10.8.0.1/24"],
+                    listen_port=51820,
+                    private_key=SERVER_PRIV,
+                    extra_interface_lines=[forbidden],
+                    metadata=ServerMetadata(endpoint="198.51.100.1"),
+                )
+                with self.assertRaises(ValidationError):
+                    render_server_config(bad_iface)
+
+                bad_peer = ServerConfig(
+                    addresses=["10.8.0.1/24"],
+                    listen_port=51820,
+                    private_key=SERVER_PRIV,
+                    metadata=ServerMetadata(endpoint="198.51.100.1"),
+                    peers=[
+                        PeerConfig(
+                            public_key=PEER1_PUB,
+                            name="alice",
+                            managed=True,
+                            allowed_ips=["10.8.0.2/32"],
+                            extra_lines=[forbidden],
+                        )
+                    ],
+                )
+                with self.assertRaises(ValidationError):
+                    render_server_config(bad_peer)
+
 
 class TestClientConfigRenderingAndSSOTResolution(unittest.TestCase):
     """Tests for §4.4 SSOT AllowedIPs resolution, DNS inheritance, and client rendering."""
@@ -1297,6 +1382,52 @@ class TestStripWgQuickDirectives(unittest.TestCase):
         ) + "\n"
         self.assertEqual(stripped, expected)
         self.assertNotIn("\r", stripped)
+
+    def test_v020_nft_nat_postup_postdown_roundtrip_and_strip(self) -> None:
+        nft_post_up = [
+            "nft add table inet wg_setup_wg0",
+            "nft add chain inet wg_setup_wg0 postrouting '{ type nat hook postrouting priority srcnat; policy accept; }'",
+            'nft add rule inet wg_setup_wg0 postrouting oifname \'"eth0"\' ip saddr 10.8.0.0/24 masquerade',
+            'nft add rule inet wg_setup_wg0 postrouting oifname \'"eth0"\' ip6 saddr fd42:42:42::/64 masquerade',
+        ]
+        nft_post_down = ["nft delete table inet wg_setup_wg0 2>/dev/null || true"]
+        cfg = ServerConfig(
+            addresses=["10.8.0.1/24", "fd42:42:42::1/64"],
+            listen_port=51820,
+            private_key=SERVER_PRIV,
+            post_up=nft_post_up,
+            post_down=nft_post_down,
+            metadata=ServerMetadata(
+                endpoint="198.51.100.1",
+                ipv6_subnet="fd42:42:42::/64",
+            ),
+            peers=[
+                PeerConfig(
+                    public_key=PEER1_PUB,
+                    name="alice",
+                    managed=True,
+                    allowed_ips=["10.8.0.2/32", "fd42:42:42::2/128"],
+                )
+            ],
+        )
+
+        rendered = render_server_config(cfg)
+        reparsed = parse_server_config(rendered)
+        self.assertEqual(reparsed.post_up, nft_post_up)
+        self.assertEqual(reparsed.post_down, nft_post_down)
+
+        stripped = strip_wg_quick_directives(rendered)
+        expected = "\n".join(
+            [
+                "[Interface]",
+                "ListenPort = 51820",
+                f"PrivateKey = {SERVER_PRIV}",
+                "[Peer]",
+                f"PublicKey = {PEER1_PUB}",
+                "AllowedIPs = 10.8.0.2/32, fd42:42:42::2/128",
+            ]
+        ) + "\n"
+        self.assertEqual(stripped, expected)
 
 
 if __name__ == "__main__":

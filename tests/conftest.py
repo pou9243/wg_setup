@@ -10,6 +10,7 @@ import hashlib
 import io
 import os
 from pathlib import Path
+import re
 import stat
 from typing import TYPE_CHECKING
 from xml.sax.saxutils import escape as _xml_escape
@@ -35,6 +36,11 @@ from wg_setup.system import CommandResult, SystemAdapter, SystemPaths, _validate
 
 if TYPE_CHECKING:
     from wg_setup.service import ExecutionContext
+
+
+_FIREWALLD_NAME_RE = re.compile(r"[a-zA-Z0-9_-]{1,17}", re.ASCII)
+_FIREWALLD_POLICY_TARGETS = frozenset({"ACCEPT", "CONTINUE", "DROP", "REJECT", "DEFAULT"})
+_DNF_ALLOWED_FLAGS = frozenset({"-y", "--assumeyes", "-q", "--quiet"})
 
 
 def make_test_key(byte_val: int) -> str:
@@ -162,10 +168,10 @@ class MockRunner:
                 stream_to_stderr=stream_to_stderr,
             )
         )
+        if args_tuple[0] in self.which_map and self.which_map[args_tuple[0]] is None:
+            raise WgEnvironmentError(f"Required command not found: {args_tuple[0]}.")
         outcome = self._lookup_outcome(args_tuple)
         if outcome is None:
-            if args_tuple[0] in self.which_map and self.which_map[args_tuple[0]] is None:
-                raise WgEnvironmentError(f"Required command not found: {args_tuple[0]}.")
             result = CommandResult(
                 args=args_tuple,
                 returncode=self.default_returncode,
@@ -318,6 +324,10 @@ def make_standard_runner(
         "qrencode": "/usr/bin/qrencode" if qrencode_installed else None,
         "iptables": "/usr/sbin/iptables" if has_iptables else None,
         "ip6tables": "/usr/sbin/ip6tables" if has_ip6tables else None,
+        "iptables-save": "/usr/sbin/iptables-save" if has_iptables else None,
+        "ip6tables-save": "/usr/sbin/ip6tables-save" if has_ip6tables else None,
+        "iptables-restore": "/usr/sbin/iptables-restore" if has_iptables else None,
+        "ip6tables-restore": "/usr/sbin/ip6tables-restore" if has_ip6tables else None,
         "nft": "/usr/sbin/nft" if has_nft else None,
         "ufw": "/usr/sbin/ufw" if has_ufw else None,
         "firewall-cmd": "/usr/bin/firewall-cmd" if has_firewalld else None,
@@ -411,7 +421,7 @@ def make_standard_runner(
         p_data = perm_policies[policy]
         xml_path = policies_dir / f"{policy}.xml"
         orig_mode = stat.S_IMODE(os.lstat(xml_path).st_mode) if xml_path.exists() else 0o644
-        target = str(p_data.get("target", "REJECT"))
+        target = str(p_data.get("target", "CONTINUE"))
         lines = [
             '<?xml version="1.0" encoding="utf-8"?>',
             f'<policy target="{_xml_escape(target)}">',
@@ -443,11 +453,54 @@ def make_standard_runner(
                 lines.append(f"  interfaces: {' '.join(ifaces)}")
         return "\n".join(lines) + ("\n" if lines else "")
 
+    def _mutate_policy_direction_zone(
+        full_args: tuple[str, ...],
+        p_name: str,
+        p_data: dict[str, object],
+        direction: str,
+        z_name: str,
+        *,
+        add: bool,
+    ) -> CommandResult:
+        if not z_name or (z_name not in perm_zones and z_name not in ("ANY", "HOST")):
+            return CommandResult(full_args, 101, "", f"Error: INVALID_ZONE: {z_name}\n")
+        same_zones = p_data[direction]
+        other_dir = "egress" if direction == "ingress" else "ingress"
+        other_zones = p_data[other_dir]
+        assert isinstance(same_zones, set) and isinstance(other_zones, set)
+        if add:
+            if z_name in ("ANY", "HOST"):
+                if any(existing != z_name for existing in same_zones):
+                    return CommandResult(full_args, 124, "", f"Error: ZONE_CONFLICT: {z_name}\n")
+            elif "ANY" in same_zones or "HOST" in same_zones:
+                return CommandResult(full_args, 124, "", f"Error: ZONE_CONFLICT: {z_name}\n")
+            if z_name == "HOST" and "HOST" in other_zones:
+                return CommandResult(
+                    full_args,
+                    124,
+                    "",
+                    "Error: INVALID_POLICY: HOST cannot be in both ingress and egress\n",
+                )
+            same_zones.add(z_name)
+            _sync_policy_xml(p_name)
+            return CommandResult(full_args, 0, "success\n", "")
+        if z_name not in same_zones:
+            return CommandResult(full_args, 11, "", f"Error: NOT_ENABLED: {z_name}\n")
+        same_zones.discard(z_name)
+        _sync_policy_xml(p_name)
+        return CommandResult(full_args, 0, "success\n", "")
+
     def _handle_perm_firewalld_op(
         full_args: tuple[str, ...],
         rest: tuple[str, ...],
+        *,
+        is_offline: bool = False,
     ) -> CommandResult:
+        if rest in (("--reload",), ("--get-active-zones",), ("--state",)):
+            return CommandResult(full_args, 2, "", "Error: INVALID_OPTION\n")
         if rest == ("--get-default-zone",):
+            if not is_offline:
+                return CommandResult(full_args, 2, "", "Error: INVALID_OPTION\n")
             return CommandResult(full_args, 0, f"{fwd_state['default_zone']}\n", "")
         if rest == ("--get-zones",):
             return CommandResult(full_args, 0, " ".join(sorted(perm_zones)) + "\n", "")
@@ -455,12 +508,16 @@ def make_standard_runner(
             return CommandResult(full_args, 0, " ".join(sorted(perm_policies)) + "\n", "")
         if len(rest) == 1 and rest[0].startswith("--get-zone-of-interface="):
             iface_q = rest[0].split("=", 1)[1]
+            if not iface_q:
+                return CommandResult(full_args, 2, "", "Error: INVALID_OPTION\n")
             for z_name, z_data in perm_zones.items():
                 if iface_q in z_data["interfaces"]:
                     return CommandResult(full_args, 0, f"{z_name}\n", "")
             return CommandResult(full_args, 2, "", "no zone\n")
         if len(rest) == 1 and rest[0].startswith("--new-zone="):
             z_name = rest[0].split("=", 1)[1]
+            if _FIREWALLD_NAME_RE.fullmatch(z_name) is None:
+                return CommandResult(full_args, 102, "", f"Error: INVALID_NAME: {z_name}\n")
             if z_name in perm_zones:
                 return CommandResult(full_args, 26, "", f"Error: NAME_CONFLICT: {z_name}\n")
             perm_zones[z_name] = {"interfaces": set(), "ports": set(), "rich_rules": set()}
@@ -468,22 +525,28 @@ def make_standard_runner(
             return CommandResult(full_args, 0, "success\n", "")
         if len(rest) == 1 and rest[0].startswith("--new-policy="):
             p_name = rest[0].split("=", 1)[1]
+            if _FIREWALLD_NAME_RE.fullmatch(p_name) is None:
+                return CommandResult(full_args, 102, "", f"Error: INVALID_NAME: {p_name}\n")
             if p_name in perm_policies:
                 return CommandResult(full_args, 26, "", f"Error: NAME_CONFLICT: {p_name}\n")
-            perm_policies[p_name] = {"ingress": set(), "egress": set(), "target": "REJECT"}
+            perm_policies[p_name] = {"ingress": set(), "egress": set(), "target": "CONTINUE"}
             _sync_policy_xml(p_name)
             return CommandResult(full_args, 0, "success\n", "")
         if len(rest) == 1 and rest[0].startswith("--info-policy="):
             p_name = rest[0].split("=", 1)[1]
             p_data = perm_policies.get(p_name)
             if p_data is None:
-                return CommandResult(full_args, 1, "", f"Error: INVALID_POLICY: {p_name}\n")
-            return CommandResult(
-                full_args,
-                0,
-                f"{p_name}\n  target: {p_data['target']}\n",
-                "",
+                return CommandResult(full_args, 123, "", f"Error: INVALID_POLICY: {p_name}\n")
+            ingress_str = " ".join(sorted(p_data["ingress"]))  # type: ignore[arg-type]
+            egress_str = " ".join(sorted(p_data["egress"]))  # type: ignore[arg-type]
+            out = (
+                f"{p_name}\n"
+                f"  priority: -1\n"
+                f"  target: {p_data['target']}\n"
+                f"  ingress-zones: {ingress_str}\n"
+                f"  egress-zones: {egress_str}\n"
             )
+            return CommandResult(full_args, 0, out, "")
         if len(rest) == 2 and rest[0].startswith("--zone="):
             z_name = rest[0].split("=", 1)[1]
             op = rest[1]
@@ -496,6 +559,8 @@ def make_standard_runner(
                 return CommandResult(full_args, 0 if has_it else 1, "yes\n" if has_it else "no\n", "")
             if op.startswith("--add-rich-rule="):
                 rule = op.split("=", 1)[1]
+                if not rule:
+                    return CommandResult(full_args, 2, "", "Error: INVALID_OPTION\n")
                 z_data["rich_rules"].add(rule)
                 _sync_zone_xml(z_name)
                 return CommandResult(full_args, 0, "success\n", "")
@@ -505,6 +570,8 @@ def make_standard_runner(
                 return CommandResult(full_args, 0 if has_it else 1, "yes\n" if has_it else "no\n", "")
             if op.startswith("--add-port="):
                 port_spec = op.split("=", 1)[1]
+                if not port_spec:
+                    return CommandResult(full_args, 2, "", "Error: INVALID_OPTION\n")
                 z_data["ports"].add(port_spec)
                 _sync_zone_xml(z_name)
                 return CommandResult(full_args, 0, "success\n", "")
@@ -514,6 +581,8 @@ def make_standard_runner(
                 return CommandResult(full_args, 0 if has_it else 1, "yes\n" if has_it else "no\n", "")
             if op.startswith("--add-interface="):
                 iface_name = op.split("=", 1)[1]
+                if not iface_name:
+                    return CommandResult(full_args, 2, "", "Error: INVALID_OPTION\n")
                 for other_z, other_data in perm_zones.items():
                     if other_z != z_name and iface_name in other_data["interfaces"]:
                         return CommandResult(full_args, 18, "", f"Error: ZONE_CONFLICT: {iface_name}\n")
@@ -522,6 +591,8 @@ def make_standard_runner(
                 return CommandResult(full_args, 0, "success\n", "")
             if op.startswith("--change-interface="):
                 iface_name = op.split("=", 1)[1]
+                if not iface_name:
+                    return CommandResult(full_args, 2, "", "Error: INVALID_OPTION\n")
                 for other_z, other_data in perm_zones.items():
                     if other_z != z_name and iface_name in other_data["interfaces"]:
                         other_data["interfaces"].discard(iface_name)
@@ -534,35 +605,50 @@ def make_standard_runner(
             op = rest[1]
             p_data = perm_policies.get(p_name)
             if p_data is None:
-                return CommandResult(full_args, 1, "", f"Error: INVALID_POLICY: {p_name}\n")
+                return CommandResult(full_args, 123, "", f"Error: INVALID_POLICY: {p_name}\n")
             if op.startswith("--query-ingress-zone="):
                 z_name = op.split("=", 1)[1]
                 has_it = z_name in p_data["ingress"]  # type: ignore[operator]
                 return CommandResult(full_args, 0 if has_it else 1, "yes\n" if has_it else "no\n", "")
             if op.startswith("--add-ingress-zone="):
                 z_name = op.split("=", 1)[1]
-                p_data["ingress"].add(z_name)  # type: ignore[attr-defined]
-                _sync_policy_xml(p_name)
-                return CommandResult(full_args, 0, "success\n", "")
+                return _mutate_policy_direction_zone(
+                    full_args, p_name, p_data, "ingress", z_name, add=True
+                )
+            if op.startswith("--remove-ingress-zone="):
+                z_name = op.split("=", 1)[1]
+                return _mutate_policy_direction_zone(
+                    full_args, p_name, p_data, "ingress", z_name, add=False
+                )
             if op.startswith("--query-egress-zone="):
                 z_name = op.split("=", 1)[1]
                 has_it = z_name in p_data["egress"]  # type: ignore[operator]
                 return CommandResult(full_args, 0 if has_it else 1, "yes\n" if has_it else "no\n", "")
             if op.startswith("--add-egress-zone="):
                 z_name = op.split("=", 1)[1]
-                p_data["egress"].add(z_name)  # type: ignore[attr-defined]
-                _sync_policy_xml(p_name)
-                return CommandResult(full_args, 0, "success\n", "")
+                return _mutate_policy_direction_zone(
+                    full_args, p_name, p_data, "egress", z_name, add=True
+                )
+            if op.startswith("--remove-egress-zone="):
+                z_name = op.split("=", 1)[1]
+                return _mutate_policy_direction_zone(
+                    full_args, p_name, p_data, "egress", z_name, add=False
+                )
             if op.startswith("--set-target="):
-                p_data["target"] = op.split("=", 1)[1]
+                target_val = op.split("=", 1)[1]
+                if target_val not in _FIREWALLD_POLICY_TARGETS:
+                    return CommandResult(full_args, 2, "", f"Error: INVALID_TARGET: {target_val}\n")
+                p_data["target"] = target_val
                 _sync_policy_xml(p_name)
                 return CommandResult(full_args, 0, "success\n", "")
-        return CommandResult(full_args, 0, "", "")
+        return CommandResult(full_args, 2, "", "Error: INVALID_OPTION\n")
 
     def handle_firewall_cmd(args: tuple[str, ...], **_kw: object) -> CommandResult:
         if runner.which("firewall-cmd") is None:
             raise WgEnvironmentError("Required command not found: firewall-cmd.")
         rest = args[1:]
+        if not rest:
+            return CommandResult(args, 2, "", "Error: INVALID_OPTION\n")
         if rest == ("--state",):
             if fwd_state["active"]:
                 return CommandResult(args, 0, "running\n", "")
@@ -570,7 +656,7 @@ def make_standard_runner(
         if rest and rest[0] == "--permanent":
             if not fwd_state["active"]:
                 return CommandResult(args, 252, "", "not running\n")
-            return _handle_perm_firewalld_op(args, rest[1:])
+            return _handle_perm_firewalld_op(args, rest[1:], is_offline=False)
         if not fwd_state["active"]:
             return CommandResult(args, 252, "", "not running\n")
         if rest == ("--get-default-zone",):
@@ -579,6 +665,8 @@ def make_standard_runner(
             return CommandResult(args, 0, _format_active_zones(), "")
         if len(rest) == 1 and rest[0].startswith("--get-zone-of-interface="):
             iface_q = rest[0].split("=", 1)[1]
+            if not iface_q:
+                return CommandResult(args, 2, "", "Error: INVALID_OPTION\n")
             for z_name, ifaces in active_zones_map.items():
                 if iface_q in ifaces:
                     return CommandResult(args, 0, f"{z_name}\n", "")
@@ -586,34 +674,67 @@ def make_standard_runner(
         if rest == ("--reload",):
             _refresh_active_zones_from_perm()
             return CommandResult(args, 0, "success\n", "")
-        return CommandResult(args, 0, "", "")
+        return CommandResult(args, 2, "", "Error: INVALID_OPTION\n")
 
     def handle_firewall_offline_cmd(args: tuple[str, ...], **_kw: object) -> CommandResult:
         if runner.which("firewall-offline-cmd") is None:
             raise WgEnvironmentError("Required command not found: firewall-offline-cmd.")
-        return _handle_perm_firewalld_op(args, args[1:])
+        rest = args[1:]
+        if any(tok in ("--permanent", "--reload", "--get-active-zones", "--state") for tok in rest):
+            return CommandResult(
+                args,
+                2,
+                "",
+                "usage: firewall-offline-cmd: error: unrecognized arguments\n",
+            )
+        return _handle_perm_firewalld_op(args, rest, is_offline=True)
 
     def handle_restorecon(args: tuple[str, ...], **_kw: object) -> CommandResult:
         if runner.which("restorecon") is None:
             raise WgEnvironmentError("Required command not found: restorecon.")
         return CommandResult(args, 0, "", "")
 
-    def handle_dnf(args: tuple[str, ...], **_kw: object) -> CommandResult:
+    def handle_dnf(
+        args: tuple[str, ...],
+        *,
+        env: Mapping[str, str] | None = None,
+        input_text: str | None = None,
+        **_kw: object,
+    ) -> CommandResult:
         if runner.which("dnf") is None:
             raise WgEnvironmentError("Required command not found: dnf.")
-        if len(args) >= 2 and args[1] == "install":
-            installed: list[str] = []
-            for tok in args[2:]:
-                if tok.startswith("-"):
-                    continue
-                installed.append(tok)
-                if tok == "wireguard-tools":
-                    runner.which_map["wg"] = "/usr/bin/wg"
-                    runner.which_map["wg-quick"] = "/usr/bin/wg-quick"
-                elif tok == "qrencode":
-                    runner.which_map["qrencode"] = "/usr/bin/qrencode"
-            return CommandResult(args, 0, f"Installed: {' '.join(installed)}\n", "")
-        return CommandResult(args, 0, "", "")
+        if input_text is not None:
+            return CommandResult(args, 1, "", "Operation aborted.\n")
+        if env is None or env.get("LC_ALL") != "C":
+            return CommandResult(args, 1, "", "Error: LC_ALL=C required for dnf.\n")
+        if len(args) < 3 or args[1] != "install":
+            sub = args[1] if len(args) >= 2 else ""
+            return CommandResult(args, 1, "", f"No such command: {sub}\n")
+
+        flags: list[str] = []
+        packages: list[str] = []
+        for tok in args[2:]:
+            if tok.startswith("-"):
+                if tok not in _DNF_ALLOWED_FLAGS:
+                    return CommandResult(args, 2, "", f"dnf: error: unrecognized arguments: {tok}\n")
+                flags.append(tok)
+            else:
+                packages.append(tok)
+
+        if "-y" not in flags and "--assumeyes" not in flags:
+            return CommandResult(args, 1, "", "Operation aborted.\n")
+        if not packages:
+            return CommandResult(args, 1, "", "Error: Need to specify packages to install.\n")
+
+        installed: list[str] = []
+        for tok in packages:
+            installed.append(tok)
+            if tok == "wireguard-tools":
+                runner.which_map["wg"] = "/usr/bin/wg"
+                runner.which_map["wg-quick"] = "/usr/bin/wg-quick"
+            elif tok == "qrencode":
+                runner.which_map["qrencode"] = "/usr/bin/qrencode"
+        return CommandResult(args, 0, f"Installed: {' '.join(installed)}\n", "")
 
     def _iface_state(iface: str) -> dict[str, bool]:
         if iface not in iface_states:

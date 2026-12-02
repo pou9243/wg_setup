@@ -1515,6 +1515,24 @@ class TestSystemAdapterPackagesSysctlAndServices(unittest.TestCase):
             )
             self.assertEqual(live_runner.calls[1].env, {"LC_ALL": "C"})
 
+            live_runner.calls.clear()
+            nonrec_stderr = io.StringIO()
+            ok_nonrec = live_adapter.restore_selinux_context(
+                real_file,
+                recursive=False,
+                stderr=nonrec_stderr,
+            )
+            self.assertTrue(ok_nonrec)
+            self.assertEqual(nonrec_stderr.getvalue(), "")
+            self.assertEqual(
+                [c.args for c in live_runner.calls],
+                [
+                    ("getenforce",),
+                    ("restorecon", str(real_file)),
+                ],
+            )
+            self.assertEqual(live_runner.calls[1].env, {"LC_ALL": "C"})
+
             # 8) Non-zero returncode and raised exceptions emit sanitized pure 7-bit ASCII [WARN] without raising
             fail_rc_runner = MockRunner(
                 responses={
@@ -1534,9 +1552,15 @@ class TestSystemAdapterPackagesSysctlAndServices(unittest.TestCase):
                     real_file, stderr=warn_buf
                 )
             )
+            self.assertEqual(
+                [c.args for c in fail_rc_runner.calls],
+                [("getenforce",), ("restorecon", str(real_file))],
+            )
             warn_msg = warn_buf.getvalue()
             self.assertTrue(warn_msg.isascii())
             self.assertIn("[WARN]", warn_msg)
+            self.assertIn("restorecon exited with code 1", warn_msg)
+            self.assertIn("restorecon: fail", warn_msg)
             self.assertNotIn("\x1b", warn_msg)
 
             exc_runner = MockRunner(
@@ -1552,11 +1576,16 @@ class TestSystemAdapterPackagesSysctlAndServices(unittest.TestCase):
                     real_file, stderr=warn_exc_buf
                 )
             )
+            self.assertEqual(
+                [c.args for c in exc_runner.calls],
+                [("getenforce",), ("restorecon", str(real_file))],
+            )
             warn_exc_msg = warn_exc_buf.getvalue()
             self.assertTrue(warn_exc_msg.isascii())
             self.assertIn("[WARN]", warn_exc_msg)
+            self.assertIn("boom", warn_exc_msg)
 
-            # restore_selinux_context remains non-raising when getenforce raises ExecutionError
+            # restore_selinux_context remains non-raising and silent on stderr when getenforce raises ExecutionError
             getenforce_exec_err_runner = MockRunner(
                 responses={("getenforce",): ExecutionError("getenforce timed out")},
                 which_map={"restorecon": "/usr/sbin/restorecon"},
@@ -1568,6 +1597,25 @@ class TestSystemAdapterPackagesSysctlAndServices(unittest.TestCase):
                     real_file, stderr=warn_getenforce_buf
                 )
             )
+            self.assertEqual(warn_getenforce_buf.getvalue(), "")
+            self.assertEqual([c.args for c in getenforce_exec_err_runner.calls], [("getenforce",)])
+
+            # Sysfs fallback on getenforce ExecutionError succeeds without spurious stderr warning
+            paths.selinux_enforce.write_text("1\n", encoding="utf-8")
+            getenforce_exec_err_runner.calls.clear()
+            warn_fallback_buf = io.StringIO()
+            self.assertTrue(
+                SystemAdapter(runner=getenforce_exec_err_runner, paths=paths).restore_selinux_context(
+                    real_file, stderr=warn_fallback_buf
+                )
+            )
+            self.assertEqual(warn_fallback_buf.getvalue(), "")
+            self.assertEqual(
+                [c.args for c in getenforce_exec_err_runner.calls],
+                [("getenforce",), ("restorecon", str(real_file))],
+            )
+            paths.selinux_enforce.unlink()
+
             # Also non-raising if is_selinux_enabled() itself raises ExecutionError
             with mock.patch.object(
                 live_adapter, "is_selinux_enabled", side_effect=ExecutionError("probe failed")
@@ -1578,6 +1626,7 @@ class TestSystemAdapterPackagesSysctlAndServices(unittest.TestCase):
                 )
                 self.assertTrue(warn_probe_buf.getvalue().isascii())
                 self.assertIn("[WARN]", warn_probe_buf.getvalue())
+                self.assertIn("probe failed", warn_probe_buf.getvalue())
 
     def test_safe_file_helpers_block_symlinks_dirs_and_fifos(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
