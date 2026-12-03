@@ -115,7 +115,7 @@ sudo dnf install -y wireguard-tools qrencode
 
 ### Option 1: Install into a Dedicated Virtual Environment (Recommended for `sudo`)
 
-Installing into `/opt/wg-setup-venv` and symlinking the binary allows running `sudo wg-setup` without manually specifying the virtual environment path (on **EL9**, replace `python3` with `python3.11`):
+Installing into `/opt/wg-setup-venv` and symlinking the binary into `/usr/local/bin/wg-setup` keeps the CLI isolated from system Python packages without needing to reference `/opt/wg-setup-venv/bin/` directly (on **EL9**, replace `python3` with `python3.11`):
 
 ```bash
 git clone https://github.com/pou9243/wg_setup.git
@@ -159,6 +159,8 @@ pipx install ./wg_setup
 > **Note:** When running a `pipx`-installed command with `sudo`, invoke it with its full path (for example, `sudo "$(which wg-setup)"`) because `sudo` resets `PATH` by default.
 
 ## Quick Start
+
+> **Note (RHEL, Clones & Fedora):** On RHEL 9/10, Rocky Linux, AlmaLinux, Oracle Linux, CentOS Stream, and Fedora, `sudo`'s default `secure_path` intentionally omits `/usr/local/bin`. Replace `sudo wg-setup` with `sudo /usr/local/bin/wg-setup` in the commands below (see [Troubleshooting](#troubleshooting) for details).
 
 ### 1. Guided Interactive Mode
 
@@ -414,8 +416,10 @@ The behaviors below describe what the code is designed to do. They are best-effo
   - `wg-setup` intentionally does not auto-enable third-party repositories. Enable CRB and EPEL manually using the commands in [System Prerequisites by Distribution](#system-prerequisites-by-distribution) (for Rocky/Alma/CentOS Stream: `sudo dnf config-manager --set-enabled crb && sudo dnf install -y epel-release`; for RHEL: `subscription-manager` CRB + `epel-release-latest-<9|10>.noarch.rpm`; for Oracle Linux: `ol<9|10>_codeready_builder` + `oracle-epel-release-el<9|10>`), then retry.
 - **SSH port undetected during `init` (Exit `4`):**
   - Pass your SSH port explicitly with `--ssh-port <port>` (for example, `sudo wg-setup init --ssh-port 2222`). On RHEL/Fedora and Ubuntu 24.04+, check `systemctl status sshd.socket` or `ssh.socket` if using socket activation.
-- **`sudo: wg-setup: command not found` after `pipx` or user `venv` install:**
-  - `sudo` uses `secure_path`. Symlink `wg-setup` into `/usr/local/bin/wg-setup` (see Option 1 above) or run `sudo "$(which wg-setup)"`.
+- **`sudo: wg-setup: command not found`:**
+  - `sudo` replaces `$PATH` with `secure_path`. On **RHEL / clones / Fedora**, `/usr/local/bin` is intentionally excluded from the default `secure_path` (`/sbin:/bin:/usr/sbin:/usr/bin`); on all distributions, user-local paths such as `~/.local/bin` (`pipx` / user `venv`) are also excluded.
+  - **Recommended:** Invoke `wg-setup` with its full path — `sudo /usr/local/bin/wg-setup` (for Option 1) or `sudo "$(command -v wg-setup)"` (for `pipx` or a user `venv`).
+  - **Optional (admin discretion):** Modifying `secure_path` widens the host-wide `sudo` trust boundary and is not recommended as a default. If you still prefer bare `sudo wg-setup` on RHEL/clones/Fedora, create a drop-in file via `sudo visudo -f /etc/sudoers.d/local-secure-path` that redefines the full `secure_path` (`+=` is not supported for `secure_path`) with `/usr/local/bin` appended at the **end** to avoid shadowing system binaries (`Defaults secure_path = /sbin:/bin:/usr/sbin:/usr/bin:/usr/local/bin`), and verify `/usr/local/bin` is owned by `root:root` with mode `0755`.
 - **`qrencode` not found (Exit `3`):**
   - Install it via `sudo apt-get install -y qrencode` (Debian/Ubuntu) or `sudo dnf install -y qrencode` (RHEL/clones with CRB+EPEL enabled, or Fedora), or pass `--auto-install-deps` in system mode.
 - **Warning about firewall persistence or SELinux `restorecon` on RHEL/Fedora:**
